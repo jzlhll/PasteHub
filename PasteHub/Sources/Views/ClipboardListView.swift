@@ -2499,11 +2499,8 @@ private struct CompactClipboardCard: View {
     }
 
     private var textLineLimit: Int {
-        switch density {
-        case .low: return item.type == .text ? 5 : 3
-        case .medium: return item.type == .text ? 4 : 2
-        case .high: return item.type == .text ? 3 : 2
-        }
+        if item.type == .text { return 5 }
+        return density == .low ? 3 : 2
     }
 
     private var cardPadding: CGFloat {
@@ -3348,7 +3345,7 @@ private struct ClipboardCard: View {
             }
 
             Text(item.displayText)
-                .lineLimit(item.type == .text ? (compactStyle ? 3 : 6) : 2)
+                .lineLimit(item.type == .text ? 5 : 2)
                 .font(.system(size: item.type == .text ? 14 : 13, weight: .medium, design: .rounded))
                 .foregroundStyle(.primary)
 
