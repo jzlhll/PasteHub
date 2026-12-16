@@ -1,0 +1,296 @@
+/* 桌面窗口使用系统标题栏，内容区铺满 WebView。 */
+html,
+body {
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  background: var(--paper);
+  user-select: none;
+}
+body {
+  display: block;
+}
+#window {
+  width: 100%;
+  max-width: none;
+  height: 100vh;
+  min-height: 0;
+  box-shadow: none;
+  border-radius: 0;
+}
+input,
+textarea {
+  user-select: text;
+}
+#toast {
+  position: fixed;
+  bottom: 38px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 9px 16px;
+  border-radius: 10px;
+  color: white;
+  background: #272939f5;
+  z-index: 10;
+  max-width: 80%;
+  font-size: 0.8125rem;
+  box-shadow: 0 6px 18px #1112;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.sheet p.row {
+  margin: 10px 0;
+  font-size: 0.8125rem;
+}
+header {
+  min-height: max(49px, 2.875rem);
+  flex-wrap: nowrap;
+}
+header h1 {
+  font-size: 0.875rem;
+  color: var(--sub);
+}
+header button {
+  padding-inline: 8px;
+}
+.group-trigger {
+  max-width: min(225px, 24vw);
+}
+#filter-menu {
+  max-height: calc(100% - 4rem);
+}
+.pair,
+.workspace {
+  display: grid;
+  grid-template-columns: calc(var(--left) - 2.5px) 5px minmax(0, 1fr);
+}
+.pair > :last-child {
+  grid-column: 3;
+}
+.pair > .path {
+  margin: 0 10px;
+}
+.pair > .path .ell {
+  flex: 1;
+  text-align: left;
+  direction: ltr;
+}
+.columns {
+  background: var(--chrome);
+  height: 1.8125rem;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.75rem;
+  color: var(--sub);
+}
+.workspace {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane {
+  overflow: auto;
+  overscroll-behavior: none;
+  min-width: 0;
+  height: 100%;
+}
+.pane::-webkit-scrollbar {
+  width: 0;
+  height: 6px;
+}
+.pane::-webkit-scrollbar-thumb {
+  background: #8c94a888;
+  border-radius: 4px;
+}
+.space {
+  width: 100%;
+  min-width: 100%;
+  position: relative;
+}
+.gutter {
+  background: var(--chrome);
+  cursor: col-resize;
+  position: relative;
+  border-inline: 1px solid var(--line);
+  touch-action: none;
+  min-height: 0;
+}
+.gutter:hover {
+  background: var(--select);
+}
+.tree {
+  height: var(--lh);
+  cursor: default;
+  white-space: nowrap;
+}
+.tree .side,
+.columns .side {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) 5.9375rem 8rem;
+  width: 100%;
+  min-width: 100%;
+  justify-items: end;
+}
+.tree .name,
+.columns .side > :first-child {
+  justify-self: start;
+  display: flex;
+  align-items: center;
+}
+.tree .name .arrow {
+  display: inline-flex;
+  width: 0.9375rem;
+  height: 1.25rem;
+}
+.tree .name span {
+  display: block;
+  max-width: none;
+}
+.tree .side > span:not(:first-child) {
+  font-size: 0.75rem;
+  color: inherit;
+}
+.tree .side.pending {
+  color: var(--quiet);
+}
+.tree .side.pending svg {
+  filter: grayscale(1);
+  opacity: 0.65;
+}
+.metadata > div {
+  overflow: hidden;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+}
+/* 两侧横向轨道占用相同高度，滚到底部时依然对齐。 */
+.code .pane {
+  overflow-x: scroll;
+  user-select: text;
+  cursor: text;
+}
+.code .pane[data-side="1"] {
+  overflow-y: scroll;
+}
+.code .line {
+  display: block;
+  height: var(--lh);
+  font:
+    calc(13rem / 12)/var(--lh) Menlo,
+    monospace;
+  tab-size: 4;
+  width: 100%;
+}
+.code .line > div {
+  overflow: visible;
+  width: max-content;
+  min-width: 100%;
+  height: var(--lh);
+  display: flex;
+  align-items: stretch;
+}
+.code .ln {
+  flex: none;
+  position: sticky;
+  left: 0;
+  min-width: max(4.7em, calc(var(--digits) * 1ch + 1rem));
+  height: var(--lh);
+  line-height: var(--lh);
+}
+.code .source {
+  white-space: pre;
+  flex: none;
+  height: var(--lh);
+  padding-right: 10px;
+}
+.code .eof {
+  color: var(--red);
+  font:
+    0.75rem -apple-system,
+    sans-serif;
+  user-select: none;
+  margin-left: 15px;
+}
+.gutter:after {
+  content: '';
+  position: absolute;
+  inset: 0 -3px;
+  z-index: 2;
+}
+.overview {
+  position: absolute;
+  top: 0;
+  right: 0;
+  background: var(--chrome);
+  border-left: 1px solid var(--line);
+  width: 14px;
+  height: 100%;
+  cursor: pointer;
+}
+.code:has(.overview) .pane[data-side="1"] {
+  margin-right: 14px;
+}
+footer {
+  gap: 15px;
+  flex-wrap: wrap;
+}
+#notice .row {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1000px) {
+  .tree .side,
+  .columns .side {
+    grid-template-columns: minmax(max-content, 1fr) 4.6875rem 7.375rem;
+    padding-inline: 6px;
+  }
+  .tree .name {
+    gap: 3px;
+  }
+  .metadata > div {
+    padding-inline: 8px;
+    gap: 6px;
+    font-size: 0.6875rem;
+  }
+}
+
+@supports not (color: light-dark(white, black)) {
+  :root {
+    --paper: #fff;
+    --ink: #20232a;
+    --sub: #616875;
+    --quiet: #747b88;
+    --line: #dee1e7;
+    --hair: #eceef2;
+    --chrome: #f8f9fb;
+    --pane: #f0f3f9;
+    --surface: #e8edf5;
+    --blue: #096de9;
+    --select: #e7f1ff;
+    --red: #cf2635;
+    --rose: #fff0ef;
+    --pink: #ffd5d3;
+    --violet: #7541c6;
+  }
+  .switch {
+    background: #d9dce1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #222327;
+      --ink: #f3f5f8;
+      --sub: #b5bdc9;
+      --quiet: #acb2be;
+      --line: #43454d;
+      --hair: #353840;
+      --chrome: #2c2d32;
+      --pane: #262936;
+      --surface: #16181d;
+      --blue: #5cabff;
+      --select: #233f61;
+      --red: #ff8b91;
+      --rose: #45272a;
+      --pink: #70333e;
+      --violet: #c9a4ff;
+    }
+  }
+}

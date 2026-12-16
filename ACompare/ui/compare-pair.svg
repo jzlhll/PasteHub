@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 168" fill="none">
+  <defs>
+    <linearGradient id="left" x2=".4" y2="1">
+      <stop stop-color="#faffff"/>
+      <stop offset="1" stop-color="#ceefe8"/>
+    </linearGradient>
+    <linearGradient id="right" x2=".5" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#d8e7ff"/>
+    </linearGradient>
+    <filter id="shadow" x="-45%" y="-40%" width="190%" height="200%">
+      <feDropShadow dy="7" stdDeviation="7" flood-color="#254970" flood-opacity=".12"/>
+      <feDropShadow dy="1" stdDeviation="1.5" flood-color="#254970" flood-opacity=".09"/>
+    </filter>
+    <path id="page" d="M13 0h42l21 21v76a13 13 0 0 1-13 13H13A13 13 0 0 1 0 97V13A13 13 0 0 1 13 0Z"/>
+    <path id="corner" d="M55 0v13a8 8 0 0 0 8 8h13"/>
+    <path id="spark" d="M0-7C1-2 2-1 7 0 2 1 1 2 0 7-1 2-2 1-7 0-2-1-1-2 0-7"/>
+  </defs>
+  <g filter="url(#shadow)">
+    <g transform="translate(53 28) rotate(-10 38 55)">
+      <use href="#page" fill="url(#left)" stroke="#92d8c5"/>
+      <use href="#corner" fill="#a2e4d0"/>
+      <path d="M15 24h18M15 40h46M15 53h30M15 79h21" stroke="#80c8b4" stroke-width="4" stroke-linecap="round"/>
+      <path d="M15 66h41" stroke="#24a884" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <g transform="translate(151 28) rotate(10 38 55)">
+      <use href="#page" fill="url(#right)" stroke="#abc9f6"/>
+      <use href="#corner" fill="#b4d2ff"/>
+      <path d="M15 24h18M15 40h46M15 66h40M15 79h21" stroke="#94b8ee" stroke-width="4" stroke-linecap="round"/>
+      <path d="M15 53h26" stroke="#4985ee" stroke-width="5" stroke-linecap="round"/>
+    </g>
+  </g>
+  <circle cx="140" cy="98" r="24" fill="#fff" stroke="#e3ecf7" filter="url(#shadow)"/>
+  <path d="M129 93h21l-5-5m6 15h-21l5 5" stroke="#376082" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <use href="#spark" x="46" y="30" fill="#70d3b8"/>
+  <use href="#spark" x="243" y="111" fill="#89b7fa"/>
+  <g fill="#9abcec">
+    <circle cx="140" cy="23" r="2.3"/>
+    <circle cx="251" cy="58" r="2"/>
+  </g>
+  <circle cx="32" cy="95" r="2.4" fill="#7ed6c0"/>
+</svg>

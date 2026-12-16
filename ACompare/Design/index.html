@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ACompare · 交互原型</title>
+<link rel="stylesheet" href="../ui/base.css">
+<link rel="stylesheet" href="../ui/tabs.css">
+<body>
+<main id="window" aria-label="ACompare"></main>
+<script src="../ui/controls.js"></script>
+<script src="../ui/tabs.js"></script>
+<script src="../ui/history.js"></script>
+<script src="../ui/text-view.js"></script>
+<script>
+const historyRows=[
+ [0,'folder','NoteDock-v1','/Users/demo/dev','NoteDock-v2','/Users/demo/dev','10:26'],
+ [0,'text','NoteSearch.kt','/Users/demo/dev/NoteDock-v1/src/main/kotlin/search','NoteSearch.kt','/Users/demo/dev/NoteDock-v2/src/main/kotlin/search','09:41'],
+ [1,'folder','search','/Users/demo/dev/NoteDock-v1/src/main/kotlin','search','/Users/demo/dev/NoteDock-v2/src/main/kotlin','18:35'],
+ [1,'text','SearchConfig.kt','/Users/demo/dev/NoteDock-v1/src/main/kotlin/search','SearchConfig.kt','/Users/demo/dev/NoteDock-v2/src/main/kotlin/search','16:02'],
+ [3,'folder','model','/Users/demo/dev/NoteDock-v1/src/main/kotlin','model','/Users/demo/dev/NoteDock-v2/src/main/kotlin','12:13'],
+ [6,'folder','src','/Users/demo/dev/NoteDock-v1','src','/Users/demo/dev/NoteDock-v2','12:10'],
+ [8,'text','build.gradle.kts','/Users/demo/dev/NoteDock-v1','build.gradle.kts','/Users/demo/dev/NoteDock-v2','12:08']
+]
+function exampleRecords(){
+  const unique=new Map()
+  historyRows.forEach((r,i)=>{
+    if(removed.has(i))return
+    const paths=[2,4].map(j=>r[j+1]+'/'+r[j])
+    if(!r[2]||!r[4]||paths[0]===paths[1])return
+    const time=new Date()
+    if(r[6]!=='刚刚'){
+      time.setDate(time.getDate()-r[0])
+      time.setHours(...r[6].split(':').map(Number),0,0)
+    }
+    unique.set(JSON.stringify([time.toDateString(),r[1],paths]),{i,page:r[1],paths,time:+time})
+  })
+  return [...unique.values()].sort((a,b)=>b.time-a.time||b.i-a.i)
+}
+const initRules={folder:{smart:true,ignore:true,size:true,time:true,tolerance:2},text:textRules()}
+const groups=[]
+const demoKey='acompare.demo.'+(location.hash.startsWith('#folder-')||location.hash==='#filter-groups'?'examples':'empty')
+let selectedId=null
+function readGroups(){
+  const saved=JSON.parse(localStorage.getItem(demoKey)||'null')
+  if(saved){
+    groups.splice(0,groups.length,...saved.groups)
+    selectedId=saved.selectedId
+  }
+}
+function saveGroups(){
+  localStorage.setItem(demoKey,JSON.stringify({groups,selectedId}))
+}
+const settings={history:true,amount:30,overview:true,numbers:true,displaySize:3,theme:localStorage.getItem('acompare.demo.theme')||'system'}
+applyTheme(settings.theme)
+const removed=new Set()
+const tabs=createTabs(createDemo,()=>tabs.open('settings'))
+function openExample(i, view='', swapped=false){
+  const r=historyRows[i]
+  const paths=[2,4].map(j=>r[j]?r[j+1]+'/'+r[j]:'')
+  return tabs.open(r[1],paths,{i,view,swapped})
+}
+function createDemo(tab,{i,view='',swapped=false}={}){
+  const {app}=tab
+  function useGroup(group){
+    state.activeGroup=structuredClone(group||null)
+    selectedId=group?.id||null
+    saveGroups()
+  }
+  const state={approved:false,removed,external:false,page:'home',modal:'',settings,groups,defaults:initRules,rules:{text:{...initRules.text}},collapsed:new Set(),expanded:new Set(),filter:false,selected:-1,folder:0,text:1,swapped:{folder:false,text:false},query:'',focus:-1}
+  const {applyDisplaySize,groupTrigger,closeGroupMenu,showGroupMenu,filtersFromForm,addMask,rulesForm,changeSetting,updateFilterField,sharedDialog}=createControls(app,state)
+  const order=(list,type=state.page)=>state.swapped[type]?[...list].reverse():list
+  const item=()=>historyRows[state[state.page]]
+  const historyView=tab.page==='home'?createHistory(app,state.collapsed):null
+  function head(folder){
+    return `<header><h1>${folder?(state.defaults.folder.smart?'智能文本比较':'快速比较'):'文件比较'}</h1>
+    ${folder?'<div class="seg">'+button('all','全部',!state.filter?'on':'')+button('diff','仅差异',state.filter?'on':'')+'</div>':textFoldSwitch(state.filter)}
+    <span class="divider"></span>${folder?groupTrigger():button('rules',ico('rules',17)+'规则')}${button('swap',ico('swap',17)+'交换')}${button('reload',ico('reload',17)+'重载')}</header>`
+  }
+  function paths(folder){
+    const r=item()
+    const path=j=>pathField(folder,r[j]?r[j+1]+'/'+r[j]:'',j)
+    return '<div class="paths '+(folder?'split':'files')+'">'+order([path(2),path(4)]).join(folder?'<span></span>':'')+'</div>'
+  }
+  // 示例中的方括号标出行内改动，Kotlin 的花括号原样保留。
+  const samples={
+    'NoteSearch.kt':[
+      ['package search'],[''],['import model.Note'],['',null,'blank'],
+      ['class NoteSearch {'],
+      ['    private val limit = ⟦20⟧','    private val limit = ⟦50⟧'],
+      [''],['    fun recent(notes: List<Note>): List<Note> {'],
+      ['        return notes.asSequence()'],['            .filterNot { it.archived }'],
+      ['            .sortedByDescending { it.updatedAt }'],['            .take(limit)'],
+      ['            .toList()'],['    }'],
+      [''],['    fun find('],['        notes: List<Note>,'],['        query: String'],['    ): List<Note> {'],
+      ['        val term = query','        val term = query⟦.trim()⟧'],
+      [null,'        if (term.isEmpty()) return emptyList()'],
+      [''],['        return notes.asSequence()'],
+      [null,'            .filterNot { it.archived }'],
+      ['            .filter { it.title.contains(term) }','            .filter { it.title.contains(term⟦, true⟧) }'],
+      ['            .distinctBy { it.id }',null],
+      ['            .sortedBy { it.updatedAt }','            .sortedBy⟦Descending⟧ { it.updatedAt }'],
+      ['            .take(limit)'],['            .toList()'],['    }'],['}']
+    ],
+    'SearchConfig.kt':[
+      ['package search'],[''],['data class SearchConfig('],
+      ['    val sortKey: String = "⟦date⟧",','    val sortKey: String = "⟦DATE⟧",','icase'],
+      ['    val maxResults: Int = ⟦20⟧,','    val maxResults: Int = ⟦50⟧,'],
+      ['    val showArchived: Boolean = ⟦true⟧','    val showArchived: Boolean = ⟦false⟧'],[')']
+    ],
+    'SearchHit.kt':[['package search'],[''],['data class SearchHit(val id: Long, val score: Int)']],
+    'SearchIndex.kt':[['package search'],[''],['class SearchIndex {'],['    private val ids = ⟦mutableListOf⟧<Long>()','    private val ids = ⟦mutableSetOf⟧<Long>()'],[''],['    fun add(id: Long) {'],['        ids.add(id)'],['    }'],['}']],
+    'SearchMode.kt':[['package search'],[''],['enum class SearchMode {'],['    TITLE,'],['    ⟦BODY⟧','    ⟦TEXT⟧'],['}']],
+    'Note.kt':[['package model'],[''],['data class Note('],['    val id: Long,'],['    val title: String,'],['    val archived: Boolean,'],['    val updatedAt: Long'],[')']],
+    'Tag.kt':[['package model'],[''],['data class Tag(val label: String)','data class Tag(val label: String)⟦ ⟧','trailing']],
+    'Main.kt':[['import search.NoteSearch'],[''],['fun main() {'],['    val search = NoteSearch()'],['    println(search.find(emptyList(), "Kotlin"))'],['}']],
+    'build.gradle.kts':[['plugins {'],['    kotlin("jvm") version "2.1.0"'],['}'],[''],['repositories {'],['    mavenCentral()'],['}']],
+    'settings.gradle.kts':[['rootProject.name = "NoteDock"']],
+    'HEAD':[['ref: refs/heads/⟦main⟧','ref: refs/heads/⟦release⟧']],
+    'search.log':[['INFO  Loading search index'],['INFO  Indexed ⟦1280⟧ notes','INFO  Indexed ⟦1520⟧ notes'],['INFO  Ready']]
+  }
+  const tree=[
+   [0,'src'],[1,'main'],[2,'kotlin'],[3,'search'],
+   [4,'NoteSearch.kt',0,0,-102181],
+   [4,'SearchConfig.kt',0,0,-3200],
+   [4,'SearchCache.kt',347,null,0],
+   [4,'SearchFilter.kt',null,312,0],
+   [4,'SearchHit.kt',0,0,1],
+   [4,'SearchIndex.kt',0,0,5470],
+   [4,'SearchMode.kt',0,0,0],
+   [3,'model'],[4,'Note.kt',0,0,0],[4,'Tag.kt',0,0,-4600],
+   [3,'Main.kt',0,0,0],
+   [0,'build.gradle.kts',0,0,0],
+   [0,'settings.gradle.kts',0,0,0],
+   [0,'search.log',12582912,13946060,-300],
+   [0,'.git'],[1,'HEAD',0,0,0]
+  ].map(([depth,name,l=null,r=null,d=0])=>{
+    if(l===0&&r===0){
+      const lengths=[0,1].map(side=>{
+        const lines=samples[name].map(([a,b=a])=>side?b:a).filter(line=>line!==null)
+        return new TextEncoder().encode(lines.join('\n').replace(/[⟦⟧]/g,'')+'\n').length
+      })
+      return [depth,name,...lengths,d]
+    }
+    return [depth,name,l,r,d]
+  })
+  function modified(i,left){
+    const d=tree[i][4]
+    return new Date(Date.UTC(2026,11,10,15,14,52)-i*429000+(left?d*1000:0)).toISOString()
+  }
+  const limit=10_000_000
+  const nonText=/\.(png|gif|jpe?g|pdf|webp|heic|mp[34]|zip|jar|class|dmg|exe|so|dylib|mov|docx?|xlsx?|pptx?|bin|gz|tar|wasm|aab|apk|ipa|wav|flac|ico|bmp)$/i
+  function textInfo(){
+    return order([2,4].map((j,side)=>{
+      const name=item()[j]
+      const i=tree.findIndex(row=>row[1]===name)
+      const bytes=item()[7]?.[side]??tree[i]?.[j===2?2:3]??0
+      const date=modified(i>=0?i:4,!side)
+      return {name,bytes,date:date.slice(5,10)+' '+date.slice(11,19)}
+    }))
+  }
+  function syntax(code){
+    const pattern=/\b(package|import|class|fun|val|var|private|return|if|true|false|enum|data)\b|\b[A-Z]\w*\b|\b\d+\b|"[^"]*"/g
+    return code.split(/(⟦[^⟧]*⟧)/).map(piece=>{
+      if(piece.startsWith('⟦'))return '<mark>'+escapeText(piece.slice(1,-1))+'</mark>'
+      return escapeText(piece).replace(pattern,(value,kw)=>'<span class="'+(kw?'kw':/^[A-Z]/.test(value)?'type':'lit')+'">'+value+'</span>')
+    }).join('')
+  }
+  function folderPage(){
+    const opt=state.defaults.folder
+    const normal=value=>opt.ignore?value.normalize('NFC').toLowerCase():value.normalize('NFC')
+    const {mode,entries:patterns}=state.activeGroup||{mode:'off',entries:[]}
+    const masks=patterns.map(p=>{
+      const parts=normal(p.name).split('*').map(part=>Array.from(part,c=>'\\u{'+c.codePointAt(0).toString(16)+'}').join(''))
+      return {dir:p.kind==='folder',pattern:new RegExp('^'+parts.join('.*')+'$','su')}
+    })
+    const parents=[]
+    const entries=[]
+    const root=item()[2]
+    const start=tree.findIndex(([_,name,l,r])=>name===root&&l===null&&r===null)
+    const base=start<0?0:tree[start][0]+1
+    const end=start<0?-1:tree.findIndex(([depth],i)=>i>start&&depth<base)
+    for(let i=start+1;i<(end<0?tree.length:end);i++){
+      const [level,name,l,r,d]=tree[i],depth=level-base
+      const dir=l===null&&r===null
+      parents.length=depth
+      const parent=parents.at(-1)
+      const match=masks.some(mask=>mask.dir===dir&&mask.pattern.test(normal(name)))
+      const blocked=parent?.blocked||(mode==='exclude'&&match)
+      const inScope=parent?.inScope||(dir&&match)
+      const contentChanged=samples[name]?.some(([a,b=a,rule])=>a!==b&&!state.defaults.text[rule])
+      const kind=dir?'dir':l===null?'R':r===null?'L':opt.smart
+        ?Math.max(l,r)>limit?'unverified':contentChanged?'content':'same'
+        :opt.time&&Math.abs(d)>opt.tolerance?(d>0?'new':'old'):opt.size&&l!==r?'size':'same'
+      const entry={depth,name,l,r,d,i,dir,kind,changed:!dir&&kind!=='same',blocked,inScope}
+      if(dir)parents.push(entry)
+      if(blocked)continue
+      if(mode==='include'&&!match&&!inScope)continue
+      // 只保留命中项所需的父路径，避免显示无关的空目录。
+      for(const ancestor of parents){
+        if(!ancestor.visible){entries.push(ancestor);ancestor.visible=true}
+      }
+      if(!dir)entries.push(entry)
+    }
+    for(const [index,e] of entries.entries()){
+      if(e.dir){
+        for(let j=index+1;j<entries.length&&entries[j].depth>e.depth;j++)e.changed ||= entries[j].changed
+      }
+    }
+    let collapseDepth=Infinity
+    const lines=entries.map(({depth,name,l,r,d,i,dir,kind,changed})=>{
+      if(depth>collapseDepth||state.filter&&!changed)return ''
+      const folded=!state.expanded.has(i)
+      collapseDepth=dir&&folded?depth:Infinity
+      const one=kind==='L'||kind==='R'
+      const side=(bytes,left)=>{
+        if(bytes===null&&!dir)return '<div class="side"></div>'
+        const cls=!changed?'same':one?'lone':kind==='unverified'?'warn':kind==='content'||kind==='size'?'hot':kind==='new'||kind==='old'?(left===(kind==='new')?'hot':'old'):''
+        const icon=changed?glyph(dir,17,false,dir):ico(dir?'folderOutline':'fileOutline',17)
+        const arrow=dir?ico(folded?'right':'down',12):''
+        const t=modified(i,left)
+        const date=dir?'':`<span class="datepart">${t.slice(5,10)} </span>${t.slice(11,19)}`
+        return `<div class="side ${cls}"><span class="name" style="padding-left:${depth*15+(dir?0:18)}px">${arrow}${icon}<span class="ell">${name}</span></span><span>${dir?'':bytes.toLocaleString('en-US')}</span><span>${date}</span></div>`
+      }
+      return button('entry:'+i,order([side(l,true),side(r,false)]).join('<span class="middle"></span>'),'tree split'+(state.selected===i?' chosen':''))
+    }).join('')
+    const cols='<div class="side"><span class="row">名称 '+ico('up',12)+'</span><span>大小（字节）</span><span>修改时间</span></div>'
+    return head(true)+paths(true)+'<div class="cols split">'+cols+'<span class="middle"></span>'+cols+'</div><div class="scroll">'+(lines||'<div class="empty">'+(state.filter?'没有差异':'没有符合过滤条件的条目')+'</div>')+'</div>'+
+      scanFooter({time:'14:53:49',elapsed:240},entries.length)
+  }
+  function textPage(){
+    const opt=state.rules.text
+    const data=textInfo()
+    const large=data.some(entry=>entry.bytes>limit)
+    const blocked=data.some(entry=>nonText.test(entry.name))
+    if(blocked||large&&!state.approved){
+      const info=data.map((entry,i)=>'<div class="row"><span class="quiet">'+(i?'右侧':'左侧')+'</span><span class="ell">'+entry.name+'</span><span class="grow"></span><span>'+entry.bytes.toLocaleString('en-US')+' 字节</span></div>').join('')
+      const title=blocked?'仅支持文本和代码文件':'文件超过 10 MB'
+      const note=blocked?'请选择可读的纯文本或源代码文件。':'尚未读取正文。比较大文件可能需要较长时间。'
+      return head(false)+paths(false)+'<div class="wait"><section class="sheet"><h2>'+title+'</h2><p class="intro">'+note+'</p><div class="box">'+info+'</div><div class="actions">'+button('back','返回','action')+(blocked?'':button('confirmRead','仍然打开','action primary'))+'</div></section></div><footer><span id="message">未读取正文</span></footer>'
+    }
+    const textRows=Object.hasOwn(samples,item()[2])?samples[item()[2]]:samples['NoteSearch.kt']
+    const meta=data.map(a=>`<div class="row"><span>${a.date}</span><span>${a.bytes.toLocaleString('en-US')} 字节</span><span class="grow"></span><span class="encoding">UTF-8</span><span>LF</span></div>`).join('')
+    const pos=[0,0]
+    const rows=textRows.map(([l,r=l,rule],i)=>{
+      const changed=l!==r&&!opt[rule]
+      const pair=order([l,r])
+      const numbers=pair.map((str,j)=>str===null?null:pos[j]++)
+      return [...numbers,changed,pair,i]
+    })
+    const {visible,blocks}=textView(rows,state.filter,state.expanded,false)
+    const lines=visible.map(row=>{
+      if(row.start!=null){
+        const fold=textFold(row,state.settings.numbers)
+        return '<div class="line">'+fold+fold+'</div>'
+      }
+      const [,,changed,pair,i]=row
+      const cells=pair.map((str,j)=>{
+        const empty=str===null
+        const single=changed&&pair.includes(null)
+        const value=changed?(str??''):(str??'').replace(/[⟦⟧]/g,'')
+        const html=single?escapeText(value):syntax(value)
+        const number=empty?'':row[j]+1
+        return `<div class="${empty?'blank':changed?'edit':''} ${single?'single':''} ${state.focus===i?'emphasis':''}">${state.settings.numbers?'<span class="ln">'+number+'</span>':''}<span${state.settings.numbers?'':' style="padding-left:12px"'}>${html}</span></div>`
+      })
+      return `<div class="line" id="line-${i}">${cells.join('')}</div>`
+    }).join('')
+    const rail=state.settings.overview?'<div class="rail">'+blocks.map((i,j)=>`<button data-do="jump:${visible[i][4]}" aria-label="差异 ${j+1}" style="top:${i/visible.length*100}%"></button>`).join('')+'</div>':''
+    const notice=state.external?'<div class="row notice"><span class="grow">'+(state.swapped.text?'左':'右')+'侧文件已在外部修改</span>'+button('later','暂不')+button('reload','重载')+'</div>':''
+    return head(false)+paths(false)+notice+'<div class="metadata">'+meta+'</div><div class="code"><div class="scroll">'+lines+'</div>'+rail+'</div>'+
+     `<footer><span>${blocks.length?'<i class="hot"></i>'+blocks.length+' 处差异':'按当前规则文本相同'}</span><span>左侧 ${pos[0]} 行</span><span>右侧 ${pos[1]} 行</span><span id="message">${large?'示例片段 · ':''}只读</span></footer>`
+  }
+  function dialog(){
+    const mode=state.modal
+    if(!mode)return ''
+    let content=''
+    if(mode!=='choose')return sharedDialog()
+      content='<h2>选择'+(state.page==='folder'?'文件夹':'文件')+'</h2><p class="intro">从最近比较中选择示例路径</p><div class="box">'+historyRows.map((r,i)=>i<7&&r[1]===state.page?button('pick:'+i,glyph(state.page==='folder',19)+r[state.picking+1]+'/'+r[state.picking]):'').join('')+'</div><div class="actions">'+button('close','取消','action')+'</div>'
+    return `<div class="shade"><section role="dialog" aria-modal="true" class="sheet ${mode==='settings'||mode==='manager'?mode:''}">${content}</section></div>`
+  }
+  let timer
+  function report(text){
+    const el=document.getElementById('message')
+    if(!el){
+      const recent=app.querySelector('.no-history .history-empty')||app.querySelector('.recent')
+      if(recent){
+        recent.querySelector('.alert')?.remove()
+        const msg=document.createElement('div')
+        msg.className='alert';msg.textContent=text
+        recent.firstElementChild.after(msg)
+        setTimeout(()=>msg.remove(),2400)
+      }
+      return
+    }
+    const original=el.dataset.base||el.textContent
+    el.dataset.base=original;el.textContent=text
+    clearTimeout(timer);timer=setTimeout(()=>el.textContent=original,1800)
+  }
+  function paint(){
+    if(tab.page==='settings'){
+      state.modal='settings'
+      app.innerHTML=sharedDialog()
+      return
+    }
+    if(state.page!=='home'){
+      const r=item()
+      tab.paths=order([2,4].map(j=>r[j]?r[j+1]+'/'+r[j]:''))
+      tab.rename()
+    }
+    const y=app.querySelector('.scroll')?.scrollTop||0
+    const missing=state.page!=='home'&&(!item()[2]||!item()[4])
+    const folder=state.page==='folder'
+    const waiting=()=>head(folder)+paths(folder)+'<div class="wait">选择或拖入另一侧的'+(folder?'文件夹':'文件')+'</div><footer><span id="message">等待选择</span></footer>'
+    app.innerHTML=(state.page==='home'?historyLayout('open:0','open:1'):missing?waiting():folder?folderPage():textPage())+dialog()
+    if(app.querySelector('.scroll'))app.querySelector('.scroll').scrollTop=y
+    const search=app.querySelector('[type=search]')
+    if(search){
+      search.value=state.query
+      historyView.update(exampleRecords())
+    }
+    if(state.modal)app.querySelectorAll(':scope > :not(.shade)').forEach(x=>x.inert=true)
+    rulesForm()
+  }
+  function openPage(i){
+    const type=historyRows[i][1]
+    state.approved=false
+    state.external=false;state.page=type;state[type]=i;state.swapped[type]=false
+    if(type==='folder'){
+      readGroups()
+      state.activeGroup=structuredClone(groups.find(g=>g.id===selectedId)||null)
+      state.expanded.clear();state.selected=-1
+      state.filter=localStorage.getItem('acompare.demo.diffOnly')==='true'
+    }else state.rules.text={...state.defaults.text}
+    state.focus=-1
+  }
+  app.addEventListener('change',e=>{
+    if(e.target.name==='foldText'){
+      state.filter=e.target.checked
+      state.expanded.clear()
+      return paint()
+    }
+    if(e.target.name==='tolerance')e.target.value=state.defaults.folder.tolerance
+  })
+  app.addEventListener('input',e=>{
+    updateFilterField(e)
+    if(e.target.type==='search'){state.query=e.target.value;historyView.update()}
+    else if(state.modal==='settings'){
+      changeSetting(e.target)
+      if(e.target.name==='theme')localStorage.setItem('acompare.demo.theme',state.settings.theme)
+      if(e.target.name==='displaySize')localStorage.setItem('acompare.demo.displaySize',state.settings.displaySize)
+    }
+    else if(state.modal)rulesForm()
+  })
+  function openSelectedRecord(){
+    const {i,page,paths}=historyView.selected
+    return tabs.openHistory(page,paths,{i})
+  }
+  app.addEventListener('dblclick',e=>{
+    if(e.target.closest('.record'))openSelectedRecord()
+  })
+  app.addEventListener('click',e=>{
+    const b=e.target.closest('[data-do]')
+    if(!b)return
+    const [op,key]=b.dataset.do.split(':'),n=Number(key),page=state.page
+    if(op==='groups'){
+      if(app.querySelector('#filter-menu'))closeGroupMenu()
+      else {readGroups();showGroupMenu()}
+      return
+    }
+    if(op==='useGroup'){useGroup(groups[n]);state.selected=-1}
+    if(op==='manageGroups'){readGroups();state.modal='manager'}
+    if(['newGroup','editGroup','copyGroup','deleteGroup'].includes(op)){
+      state.editingGroup={source:groups[n],copy:op==='copyGroup',origin:state.modal}
+      state.modal=op==='deleteGroup'?'deleteGroup':'editor'
+    }
+    if(op==='cancelGroup')state.modal=state.editingGroup.origin
+    if(op==='confirmDelete'){
+      if(selectedId===state.editingGroup.source.id)selectedId=null
+      groups.splice(groups.indexOf(state.editingGroup.source),1)
+      saveGroups()
+      state.modal='manager'
+    }
+    if(op==='saveGroup'){
+      const field=app.querySelector('[name=groupName]')
+      const name=field.value.trim().normalize('NFC')
+      const old=state.editingGroup.copy?null:state.editingGroup.source
+      if(groups.some(g=>g!==old&&g.name===name)){
+        field.setCustomValidity('已有同名组合，请换一个名称')
+        field.reportValidity()
+        return
+      }
+      if(!name||!addMask())return
+      const next={name,...filtersFromForm()}
+      if(old){
+        Object.assign(old,next)
+        saveGroups()
+        state.modal='manager'
+      }else{
+        next.id=crypto.randomUUID()
+        groups.push(next)
+        useGroup(next)
+        state.modal=''
+      }
+    }
+    if(op==='confirmRead'){state.approved=true;if(state.settings.history)state.removed.delete(state.text)}
+    if(op==='pick'||op==='reload')state.approved=false
+    if(op==='addMask'){addMask();return}
+    if(op==='removeMask'){
+      b.closest('.mask-item').remove()
+      rulesForm()
+      return
+    }
+    if(op==='forget')state.removed.add(historyView.record(n).i)
+    if(op==='clear')state.modal='clear'
+    if(op==='erase'){historyRows.forEach((_,i)=>state.removed.add(i));state.modal=''}
+    if(op==='preview'){app.querySelector('#context')?.remove();report('原型演示 · '+b.textContent);return}
+    if(op==='later'||op==='reload')state.external=false
+    if(op==='open')return openExample(n)
+    if(op==='record')return historyView.select(n)
+    if(op==='openRecord')return openSelectedRecord()
+    if(op==='group')return historyView.toggleGroup(key)
+    if(op==='close')state.modal=''
+    if(op==='back')return tab.close()
+    if(op==='copyPath'){
+      const r=item()
+      navigator.clipboard.writeText(historyView?historyView.selected.paths[n]:r[n+1]+'/'+r[n]).then(()=>markPathCopied(b)).catch(()=>report('复制失败'))
+      return
+    }
+    if(op==='choose'){state.picking=n;state.modal='choose'}
+    if(op==='pick'){
+      if(page==='text')state.expanded.clear()
+      const r=item(),j=state.picking
+      const updated=r.map((x,i)=>i===j||i===j+1?historyRows[n][i]:x)
+      if(r[7]){updated[7]=[...r[7]];updated[7][j===2?0:1]=null}
+      state[page]=historyRows.push(updated)-1
+      if(page==='folder'){state.expanded.clear();state.selected=-1}
+      state.modal=''
+    }
+    if(op==='rules')state.modal='rules:text'
+    if(op==='reset'){
+      for(const [k,v] of Object.entries(state.defaults.text))app.querySelector('[name='+k+']').checked=v
+      return
+    }
+    if(op==='apply'){
+      const values={}
+      for(const k of Object.keys(initRules.text))values[k]=app.querySelector('[name='+k+']').checked
+      if(app.querySelector('[name=remember]').checked)state.defaults.text={...values}
+      state.rules.text=values
+      state.expanded.clear()
+      state.modal=''
+    }
+    if(op==='swap'){
+      state.swapped[page]=!state.swapped[page]
+      const r=item()
+      if(state.settings.history&&r[2]&&r[4]&&!state.removed.has(state[page])){
+        const sides=order([2,4])
+        historyRows.push([0,page,...sides.flatMap(j=>r.slice(j,j+2)),'刚刚',r[7]&&order(r[7])])
+      }
+    }
+    if(op==='cancel'){
+      app.querySelector('.scan-status')?.remove()
+      app.querySelector('.scroll').innerHTML='<div class="empty">已取消，点击重载重新比较</div>'
+      return
+    }
+    if(op==='reload'){if(page==='text')state.expanded.clear();paint();report('已重载');return}
+    if(op==='toggleText')toggle(state.expanded,n)
+    if(op==='diff'||op==='all'){
+      state.filter=op==='diff'
+      localStorage.setItem('acompare.demo.diffOnly',String(state.filter))
+      state.focus=-1
+    }
+    if(op==='compareNew'||op==='compareHere'){
+      const idx=entryRecord(state.selected,'folder')
+      if(op==='compareNew')return openExample(idx,'',state.swapped.folder)
+      state.folder=idx
+      state.selected=-1
+      state.expanded.clear()
+      app.querySelector('.scroll').scrollTop=0
+    }
+    if(op==='entry'){
+      state.selected=n
+      if(tree[n][2]===null&&tree[n][3]===null)toggle(state.expanded,n)
+      else if(tree[n][2]===null||tree[n][3]===null){paint();report('仅一侧存在，无法比较正文');return}
+      else{
+        if(e.detail<2&&e.detail!==0){app.querySelector('.chosen')?.classList.remove('chosen');b.classList.add('chosen');report('双击打开文件比较');return}
+        const idx=entryRecord(n,'text')
+        return openExample(idx,'',state.swapped.folder)
+      }
+    }
+    if(op==='jump'){state.focus=n;paint();document.getElementById('line-'+n).scrollIntoView({block:'nearest'});return}
+    paint()
+  })
+  function entryRecord(n,type){
+    const r=item(),name=tree[n][1],dirs=[]
+    for(let j=n-1;j>=0&&dirs.length<tree[n][0];j--){
+      if(tree[j][0]!==tree[n][0]-dirs.length-1)continue
+      if(tree[j][1]===r[2])break
+      dirs.unshift(tree[j][1])
+    }
+    const parent=j=>[r[j+1],r[j],...dirs].join('/')
+    const idx=historyRows.push([0,type,name,parent(2),name,parent(4),'刚刚'])-1
+    if(!state.settings.history||tree[n][2]>limit||tree[n][3]>limit)state.removed.add(idx)
+    return idx
+  }
+  function menu(target,x,y){
+    app.querySelector('#context')?.remove()
+    const record=target.closest('.record')
+    const side=target.closest('.tree .side,.path')
+    if(!record&&(!side||!side.textContent.trim()))return
+    const box=document.createElement('div')
+    box.id='context'
+    if(record){
+      box.innerHTML=button('forget:'+record.dataset.do.split(':')[1],'移除此条记录')+button('clear','清空历史记录…')
+    }else{
+      const label=side.querySelector('.ell').textContent
+      if(side.classList.contains('path')&&!item()[side.dataset.side])return
+      const row=side.closest('.tree')
+      let actions=''
+      if(row){
+        state.selected=Number(row.dataset.do.split(':')[1])
+        app.querySelector('.chosen')?.classList.remove('chosen')
+        row.classList.add('chosen')
+        const entry=tree[state.selected]
+        if(entry[2]===null&&entry[3]===null)actions=directoryActions()
+      }
+      box.innerHTML='<small>'+escapeText(label)+'</small>'+actions+['在 Finder 中显示','复制完整路径','使用默认应用打开'].map(t=>button('preview',t)).join('')
+    }
+    app.append(box)
+    const rect=app.getBoundingClientRect()
+    box.style.left=Math.max(4,Math.min(x-rect.left,rect.width-box.offsetWidth-4))+'px'
+    box.style.top=Math.max(4,Math.min(y-rect.top,rect.height-box.offsetHeight-4))+'px'
+  }
+  app.addEventListener('pointerdown',e=>{
+    if(!e.target.closest('#filter-menu,.group-trigger'))closeGroupMenu()
+    if(!e.target.closest('#context'))app.querySelector('#context')?.remove()
+  })
+  app.addEventListener('contextmenu',e=>{
+    if(state.modal||!e.target.closest('.record,.tree,.path'))return
+    e.preventDefault()
+    menu(e.target,e.clientX,e.clientY)
+  })
+  function dropSide(x){
+    const rect=app.getBoundingClientRect()
+    return x<rect.left+rect.width/2?0:1
+  }
+  app.addEventListener('dragover',e=>{
+    e.preventDefault()
+    if(state.modal||!e.dataTransfer.types.includes('Files'))return
+    e.dataTransfer.dropEffect='copy'
+    const overlay=app.querySelector('.dropping')||document.createElement('div')
+    overlay.className='dropping'
+    const pair=e.dataTransfer.items.length>1
+    const split=!pair&&state.page!=='home'
+    const right=dropSide(e.clientX)
+    overlay.style.left=split&&right?'50%':'6px'
+    overlay.style.right=split&&!right?'50%':'6px'
+    overlay.textContent=pair?'松开以比较两个文件或文件夹':'松开放入'+(split&&right?'右侧':'左侧')
+    if(!overlay.isConnected)app.append(overlay)
+  })
+  app.addEventListener('dragleave',e=>{
+    if(!app.contains(e.relatedTarget))app.querySelector('.dropping')?.remove()
+  })
+  app.addEventListener('drop',e=>{
+    e.preventDefault()
+    app.querySelector('.dropping')?.remove()
+    if(state.modal)return
+    const targets=Array.from(e.dataTransfer.items).filter(it=>it.kind==='file').map(it=>{
+      const entry=it.webkitGetAsEntry?.()
+      const name=entry?.name||it.getAsFile()?.name
+      return {name,type:entry?.isDirectory?'folder':'text',size:it.getAsFile()?.size}
+    })
+    if(!targets.length)return
+    if(targets.length>2||targets.some(t=>!t.name||t.type!==targets[0].type)){
+      report('请拖入一个或两个同类型的对象')
+      return
+    }
+    const type=targets[0].type,homePage=state.page==='home'
+    if(!homePage&&type!==state.page){report('拖入类型与当前页面不符');return}
+    const pair=homePage?[['',''],['','']]:order([item().slice(2,4),item().slice(4,6)])
+    const sizes=homePage?[null,null]:order([...(item()[7]||[null,null])])
+    targets.forEach((t,i)=>{
+      const slot=homePage||targets.length===2?i:dropSide(e.clientX)
+      pair[slot]=[escapeText(t.name),'示例']
+      sizes[slot]=t.size
+    })
+    const idx=historyRows.push([0,type,...pair.flat(),'刚刚',sizes])-1
+    state.approved=false
+    if(!state.settings.history||pair.some(side=>!side[0]||nonText.test(side[0]))||sizes.some(size=>size>limit))state.removed.add(idx)
+    if(homePage)return openExample(idx)
+    else{
+      state[type]=idx
+      if(type==='folder'){state.expanded.clear();state.selected=-1}
+      state.swapped[type]=false
+      state.external=false
+    }
+    paint()
+    report('拖放演示 · 仅展示示例内容')
+  })
+  function init(){
+    if(i!==undefined){
+      openPage(i)
+      state.swapped[state.page]=swapped
+    }
+    if(view==='text-folded')state.filter=true
+    if(view==='text-rules')state.modal='rules:text'
+    if(view==='folder-rules'){state.editingGroup={origin:''};state.modal='editor'}
+    // 仅指定的展示页面加载示例组合，首次打开时列表为空。
+    if(['folder-include','folder-exclude','folder-filters','filter-groups'].includes(view)){
+      if(!groups.length&&!localStorage.getItem(demoKey)){
+        const sample=(name,mode,dirs,files)=>({id:crypto.randomUUID(),name,mode,entries:[
+          ...dirs.map(name=>({kind:'folder',name})),...files.map(name=>({kind:'file',name}))
+        ]})
+        groups.push(sample('Android 工程','exclude',['.git','.gradle','build','.idea'],['*.log','*.tmp']),
+          sample('Kotlin 源码','include',[],['*.kt','*.kts']),
+          sample('前端项目','exclude',['node_modules','dist','.git'],['*.map']),
+          sample('配置文件','include',[],['*.json','*.toml','*.properties']))
+      }
+      if(view==='folder-filters'){
+        if(!localStorage.getItem(demoKey))useGroup(groups[0])
+      }else if(view==='filter-groups')state.modal='manager'
+      else{
+        state.editingGroup={source:groups[view==='folder-include'?1:0],origin:'manager'}
+        state.modal='editor'
+      }
+    }
+    if(view==='text-changed')state.external=true
+    const menuPreview=view==='folder-menu'||view==='folder-directory-menu'
+    if(menuPreview){
+      state.expanded=new Set([0,1,2,3])
+      state.selected=view==='folder-menu'?4:3
+    }
+    paint()
+    if(view==='folder-progress'){
+      app.querySelector('.scan-status').outerHTML=scanFooter(null,0)
+      updateScanProgress(app.querySelector('.scan-status'),4286,7115,state.defaults.folder.smart)
+    }
+    if(view==='folder-filters')showGroupMenu()
+    if(menuPreview){
+      const row=app.querySelector('.chosen .side:last-child')
+      if(!row)return
+      const bounds=row.getBoundingClientRect()
+      menu(row,bounds.x+125,bounds.y+23)
+    }
+  }
+  function syncDisplaySize(){
+    applyDisplaySize(Number(localStorage.getItem('acompare.demo.displaySize')))
+  }
+  syncDisplaySize()
+  init()
+  return {
+    showHistory(view){
+      historyView.update(view==='home-empty'?[]:exampleRecords())
+      if(view==='home-unselected')historyView.select(-1)
+    },
+    blur(){
+      closeGroupMenu()
+      app.querySelector('#context')?.remove()
+      app.querySelector('.dropping')?.remove()
+    },
+    reattach(){
+      syncDisplaySize()
+      if(!state.modal)paint()
+    },
+    syncDisplaySize,
+  }
+}
+
+function route(){
+  const view=location.hash.slice(1)
+  for(const tab of [...tabs.recent])tab.close()
+  tabs.open('home')
+  if(view.startsWith('home')||!view)tabs.active().content.showHistory(view)
+  if(view==='settings')tabs.open('settings')
+  if(view.startsWith('folder')||view==='filter-groups')openExample(0,view)
+  if(view.startsWith('text')){
+    openExample(0)
+    if(view==='text-large'){
+      const i=historyRows.push([0,'text','search.log','~/dev/NoteDock-v1','search.log','~/dev/NoteDock-v2','刚刚'])-1
+      removed.add(i)
+      openExample(i,view)
+    }else openExample(1,view)
+  }
+}
+window.addEventListener('focus',()=>tabs.active().content.syncDisplaySize())
+window.addEventListener('hashchange',route)
+route()
+</script>
+</body>
+</html>

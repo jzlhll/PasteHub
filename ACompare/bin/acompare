@@ -1,0 +1,32 @@
+#!/bin/bash
+set -eu
+if [[ ${1-} == -- ]]; then shift; fi
+if (( $# > 2 )); then
+  echo '用法: acompare [--] [左侧路径 [右侧路径]]' >&2
+  exit 2
+fi
+if (( $# == 0 )); then exec /usr/bin/open -a ACompare; fi
+kind=''
+paths=()
+for path in "$@"; do
+  if [[ -z $path || ! -r $path ]]; then
+    echo "路径不存在或无法读取: $path" >&2
+    exit 1
+  fi
+  if [[ -d $path && -x $path ]]; then
+    current=folder
+  elif [[ -f $path ]]; then
+    current=text
+  else
+    echo "无法访问该文件或目录: $path" >&2
+    exit 1
+  fi
+  if [[ -n $kind && $kind != "$current" ]]; then
+    echo "不能混合比较文件和目录: $path" >&2
+    exit 2
+  fi
+  kind=$current
+  [[ $path == /* ]] || path="$PWD/$path"
+  paths+=("$path")
+done
+exec /usr/bin/open -a ACompare "${paths[@]}"
