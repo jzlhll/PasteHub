@@ -10,6 +10,7 @@
 <script src="../ui/controls.js"></script>
 <script src="../ui/tabs.js"></script>
 <script src="../ui/history.js"></script>
+<script src="../ui/folder.js"></script>
 <script src="../ui/text-view.js"></script>
 <script>
 const historyRows=[
@@ -180,7 +181,7 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     const base=start<0?0:tree[start][0]+1
     const end=start<0?-1:tree.findIndex(([depth],i)=>i>start&&depth<base)
     for(let i=start+1;i<(end<0?tree.length:end);i++){
-      const [level,name,l,r,d]=tree[i],depth=level-base
+      const [level,name,l,r]=tree[i],depth=level-base
       const dir=l===null&&r===null
       parents.length=depth
       const parent=parents.at(-1)
@@ -188,10 +189,10 @@ function createDemo(tab,{i,view='',swapped=false}={}){
       const blocked=parent?.blocked||(mode==='exclude'&&match)
       const inScope=parent?.inScope||(dir&&match)
       const contentChanged=samples[name]?.some(([a,b=a,rule])=>a!==b&&!state.defaults.text[rule])
-      const kind=dir?'dir':l===null?'R':r===null?'L':opt.smart
-        ?Math.max(l,r)>limit?'unverified':contentChanged?'content':'same'
-        :opt.time&&Math.abs(d)>opt.tolerance?(d>0?'new':'old'):opt.size&&l!==r?'size':'same'
-      const entry={depth,name,l,r,d,i,dir,kind,changed:!dir&&kind!=='same',blocked,inScope}
+      const sides=[l,r].map((bytes,k)=>bytes===null?null:{bytes,time:Date.parse(modified(i,k===0))})
+      const content=Math.max(l,r)>limit?null:{Ok:!contentChanged}
+      const kind=dir?'same':classify({sides,content},opt)
+      const entry={depth,name,l,r,i,dir,kind,changed:kind!=='same',blocked,inScope}
       if(dir)parents.push(entry)
       if(blocked)continue
       if(mode==='include'&&!match&&!inScope)continue
@@ -207,14 +208,13 @@ function createDemo(tab,{i,view='',swapped=false}={}){
       }
     }
     let collapseDepth=Infinity
-    const lines=entries.map(({depth,name,l,r,d,i,dir,kind,changed})=>{
+    const lines=entries.map(({depth,name,l,r,i,dir,kind,changed})=>{
       if(depth>collapseDepth||state.filter&&!changed)return ''
       const folded=!state.expanded.has(i)
       collapseDepth=dir&&folded?depth:Infinity
-      const one=kind==='L'||kind==='R'
       const side=(bytes,left)=>{
         if(bytes===null&&!dir)return '<div class="side"></div>'
-        const cls=!changed?'same':one?'lone':kind==='unverified'?'warn':kind==='content'||kind==='size'?'hot':kind==='new'||kind==='old'?(left===(kind==='new')?'hot':'old'):''
+        const cls=folderSideColor(dir&&changed?'different':kind,left?0:1)
         const icon=changed?glyph(dir,17,false,dir):ico(dir?'folderOutline':'fileOutline',17)
         const arrow=dir?ico(folded?'right':'down',12):''
         const t=modified(i,left)
@@ -624,10 +624,8 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     }
     if(view==='text-changed')state.external=true
     const menuPreview=view==='folder-menu'||view==='folder-directory-menu'
-    if(menuPreview){
-      state.expanded=new Set([0,1,2,3])
-      state.selected=view==='folder-menu'?4:3
-    }
+    if(menuPreview||view==='folder-differences')state.expanded=new Set([0,1,2,3])
+    if(menuPreview)state.selected=view==='folder-menu'?4:3
     paint()
     if(view==='folder-progress'){
       app.querySelector('.scan-status').outerHTML=scanFooter(null,0)

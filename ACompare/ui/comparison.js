@@ -67,20 +67,7 @@ function createComparison(tab, state, groupTrigger, showNotice) {
     const entry = row.sides[k]
     if (!entry) return ''
     const s = row.status
-    const color =
-      s === 'pending' || s === 'same'
-        ? s
-        : s === 'error' || s === 'conflict'
-          ? 'warn'
-          : s === 'left' || s === 'right'
-            ? 'lone'
-            : s === 'leftNew' || s === 'rightNew'
-              ? k === Number(s === 'rightNew')
-                ? 'hot'
-                : 'old'
-              : s === 'content' || s === 'size' || s === 'different'
-                ? 'hot'
-                : ''
+    const color = folderSideColor(s, k)
     const directory = entry.kind === 'folder'
     const icon =
       s === 'same'

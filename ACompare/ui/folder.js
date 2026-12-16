@@ -30,11 +30,24 @@ function classify(row, p) {
   if (row.folder) return 'same'
   if (p.smart) {
     if (row.content?.Ok === true) return 'same'
-    return row.content?.Ok === false ? 'content' : 'error'
+    if (row.content?.Ok !== false) return 'error'
   }
-  if (p.time && Math.abs(l.time - r.time) > 1000 * p.tolerance)
-    return l.time > r.time ? 'leftNew' : 'rightNew'
+  // 智能模式只在正文已确认不同时用时间区分新旧，不受快速模式的时间开关影响。
+  if ((p.smart || p.time) && Number.isFinite(l.time) && Number.isFinite(r.time)) {
+    const delta = l.time - r.time
+    if (Math.abs(delta) > 1000 * p.tolerance) return delta > 0 ? 'leftNew' : 'rightNew'
+  }
+  if (p.smart) return 'content'
   return p.size && l.bytes !== r.bytes ? 'size' : 'same'
+}
+
+function folderSideColor(status, side) {
+  if (status === 'pending' || status === 'same') return status
+  if (status === 'error' || status === 'conflict') return 'warn'
+  if (status === 'left' || status === 'right') return 'lone'
+  if (status === 'leftNew') return side === 0 ? 'hot' : 'old'
+  if (status === 'rightNew') return side === 1 ? 'hot' : 'old'
+  return 'hot'
 }
 
 // 行号按后端的逐层遍历顺序分配，显示时再按父子关系展开。
@@ -151,8 +164,10 @@ class FolderTree {
             ? '子项未能比较'
             : '类型待确认'
           : statusLabel[row.status])
-    if (['leftNew', 'rightNew'].includes(row.status) && this.rules.size && row.bytes[0] !== row.bytes[1])
-      row.reason += ' · 大小不同'
+    if (row.status === 'leftNew' || row.status === 'rightNew') {
+      if (this.rules.smart) row.reason = statusLabel.content + ' · ' + row.reason
+      else if (this.rules.size && row.bytes[0] !== row.bytes[1]) row.reason += ' · 大小不同'
+    }
   }
 
   // 修改全局条件时仅重算已经收到属性的行，保留剩余行的等待状态。

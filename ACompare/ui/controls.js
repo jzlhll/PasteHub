@@ -289,12 +289,15 @@ function createControls(app, state) {
 
   function folderSettings() {
     const d = state.defaults.folder
+    const hint = d.smart
+      ? `正文不同时，时间差超过 ${Number(d.tolerance)} 秒则较新侧标红、较旧侧标灰，否则两侧标红。超过 10&nbsp;MB 时跳过校验。`
+      : '仅比较勾选的文件属性，不读取正文。'
     return `<h3>文件夹比较</h3>
       <div class="seg display-size compare-mode" role="radiogroup" aria-label="比较方式">
         <label><input type="radio" name="smart" value="smart" ${d.smart ? 'checked' : ''}>智能文本比较</label>
         <label><input type="radio" name="smart" value="quick" ${d.smart ? '' : 'checked'}>快速比较</label>
       </div>
-      <p class="footnote">${d.smart ? '按默认文本规则校验正文，大小和时间仅供参考。超过 10 MB 时跳过校验。' : '仅比较勾选的文件属性，不读取正文。'}</p>
+      <p class="footnote">${hint}</p>
       <div class="box">${check('ignore', '忽略名称大小写', d.ignore)}
       ${
         d.smart
