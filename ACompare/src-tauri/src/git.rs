@@ -1,4 +1,8 @@
+mod history;
+mod storage;
+
 use crate::Job;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -10,6 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub use storage::init_cache;
 use unicode_normalization::UnicodeNormalization;
 
 fn executable(path: &Path) -> Command {
@@ -33,11 +38,11 @@ fn executable(path: &Path) -> Command {
 // 按 NUL 分隔读取，文件名可以包含换行。等待读取期间也能取消无输出的 Git 进程。
 fn run(
     cmd: &mut Command,
-    job: Option<&Job>,
+    stop: Option<&AtomicBool>,
     deadline: Instant,
     mut consume: impl FnMut(&[u8]) -> bool + Send,
 ) -> Option<()> {
-    if Instant::now() >= deadline || job.is_some_and(|j| j.check().is_err()) {
+    if Instant::now() >= deadline || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return None;
     }
     let nul_terminated = cmd.get_args().any(|arg| arg == "-z");
@@ -77,7 +82,8 @@ fn run(
                     return Some(());
                 }
                 Err(RecvTimeoutError::Timeout)
-                    if Instant::now() < deadline && job.is_none_or(|j| j.check().is_ok()) => {}
+                    if Instant::now() < deadline
+                        && stop.is_none_or(|s| !s.load(Ordering::Relaxed)) => {}
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -108,7 +114,8 @@ fn available(path: &Path) -> bool {
         valid = line.starts_with(b"git version ");
         true
     })
-    .is_some() && valid
+    .is_some()
+        && valid
 }
 
 fn locate(path: String) -> Option<String> {
@@ -118,7 +125,13 @@ fn locate(path: String) -> Option<String> {
     let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
     #[cfg(target_os = "macos")]
     dirs.extend(
-        ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"].map(PathBuf::from),
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/local/bin",
+            "/usr/bin",
+        ]
+        .map(PathBuf::from),
     );
     #[cfg(target_os = "linux")]
     dirs.extend(["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"].map(PathBuf::from));
@@ -175,133 +188,183 @@ fn path_key(bytes: &[u8]) -> Option<Cow<'_, str>> {
     })
 }
 
-// 只为本次实际列出的文件查询历史。普通目录、未跟踪文件及查询失败的路径沿用磁盘时间。
+// 同一侧的仓库识别、工作区检查和历史查询共用超时预算。
+struct Query<'a> {
+    git: &'a Path,
+    stop: Option<&'a AtomicBool>,
+    root: PathBuf,
+    scope: PathBuf,
+    deadline: Instant,
+}
+
+impl<'a> Query<'a> {
+    fn new(git: &'a Path, job: Option<&'a Job>, dir: &Path, scope: &Path) -> Option<Self> {
+        let deadline = Instant::now() + Duration::from_secs(if job.is_some() { 30 } else { 3 });
+        let stop = job.map(|j| j.stop.as_ref());
+        let mut root = Vec::new();
+        let mut repo = command(git, dir);
+        repo.args(["rev-parse", "--show-toplevel"]);
+        run(&mut repo, stop, deadline, |line| {
+            root.extend_from_slice(line);
+            true
+        })?;
+        let root = fs::canonicalize(std::str::from_utf8(&root).ok()?.strip_suffix('\n')?).ok()?;
+        let mut scope = scope.strip_prefix(&root).ok()?.to_owned();
+        if scope.as_os_str().is_empty() {
+            scope.push(".");
+        }
+        Some(Self {
+            git,
+            stop,
+            root,
+            scope,
+            deadline,
+        })
+    }
+
+    fn run(&self, args: &[&str], consume: impl FnMut(&[u8]) -> bool + Send) -> Option<()> {
+        let mut cmd = command(self.git, &self.root);
+        cmd.args(args).arg("--").arg(&self.scope);
+        run(&mut cmd, self.stop, self.deadline, consume)
+    }
+
+    fn head(&self) -> Option<String> {
+        let mut cmd = command(self.git, &self.root);
+        cmd.args(["rev-parse", "--verify", "HEAD^{commit}"]);
+        let mut head = String::new();
+        run(&mut cmd, self.stop, self.deadline, |line| {
+            if let Ok(hash) = std::str::from_utf8(line) {
+                head = hash.trim().to_owned();
+            }
+            true
+        })?;
+        (!head.is_empty()).then_some(head)
+    }
+
+    // 禁用重命名配对后，每条记录只含一个路径。
+    fn changes(&self, mut visit: impl FnMut(&str) + Send) -> Option<()> {
+        let args = [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uno",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ];
+        self.run(&args, |field| {
+            if let Some(name) = field.get(3..).and_then(path_key) {
+                visit(&name);
+            }
+            true
+        })
+    }
+
+    // 每笔提交以空字段和提交时间开头，首个路径前有一个换行。收齐后立即停止遍历。
+    fn history(
+        &self,
+        revision: &str,
+        mut visit: impl FnMut(&str, i64) -> bool + Send,
+    ) -> Option<()> {
+        let args = [
+            "log",
+            "--format=%x00%ct",
+            "--name-only",
+            "-z",
+            "-c",
+            "--no-renames",
+            "--no-show-signature",
+            "--no-ext-diff",
+            "--no-textconv",
+            revision,
+        ];
+        let mut header = false;
+        let mut first = false;
+        let mut time = None;
+        self.run(&args, |field| {
+            if field.is_empty() {
+                header = true;
+            } else if header {
+                header = false;
+                first = true;
+                time = std::str::from_utf8(field)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok());
+            } else if let Some(seconds) = time {
+                let path = if first {
+                    field.strip_prefix(b"\n").unwrap_or(field)
+                } else {
+                    field
+                };
+                first = false;
+                if let Some(name) = path_key(path) {
+                    return visit(&name, seconds);
+                }
+            }
+            true
+        })
+    }
+}
+
+// 工作区状态只影响本次结果，提交时间缓存始终按仓库和目标提交构建。
 fn times<'a>(
     git: &Path,
     job: Option<&Job>,
     dir: &Path,
     scope: &Path,
     files: impl Iterator<Item = &'a Path>,
+    whole: bool,
 ) -> Option<Times> {
-    // 同一侧的仓库识别、状态和历史查询共用等待时间。
-    let deadline = Instant::now() + Duration::from_secs(if job.is_some() { 30 } else { 3 });
-    let mut root = Vec::new();
-    let mut repo = command(git, dir);
-    repo.args(["rev-parse", "--show-toplevel"]);
-    run(&mut repo, job, deadline, |line| {
-        root.extend_from_slice(line);
-        true
-    })?;
-    let root = fs::canonicalize(std::str::from_utf8(&root).ok()?.strip_suffix('\n')?).ok()?;
-    let scope = scope.strip_prefix(&root).ok()?;
-    let scope = if scope.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        scope
-    };
-    let query = |args: &[&str]| {
-        let mut cmd = command(git, &root);
-        cmd.args(args).arg("--").arg(scope);
-        cmd
-    };
+    let mut files = files.peekable();
+    if files.peek().is_none() {
+        return Some(Times::new());
+    }
+    let query = Query::new(git, job, dir, scope)?;
+    let head = query.head()?;
     let mut wanted: HashMap<_, _> = files
         .filter_map(|file| {
-            let name = file.strip_prefix(&root).ok()?.to_str()?;
+            let name = file.strip_prefix(&query.root).ok()?.to_str()?;
             #[cfg(windows)]
             let name = name.replace('\\', "/");
             Some((name.nfc().collect::<String>(), file))
         })
         .collect();
     if wanted.is_empty() {
-        return None;
+        return Some(Times::new());
     }
-    let mut clean = HashMap::new();
-    let mut tracked = query(&["ls-files", "-z", "--cached"]);
-    run(&mut tracked, job, deadline, |field| {
-        if let Some(name) = path_key(field) {
-            if let Some((key, file)) = wanted.remove_entry(name.as_ref()) {
-                clean.insert(key, file);
-            }
-        }
-        !wanted.is_empty()
+    let paths = if whole && query.scope == Path::new(".") {
+        None
+    } else {
+        Some(wanted.keys().cloned().collect())
+    };
+    let cached = storage::lookup(&query, &head, paths, job)?;
+    query.changes(|name| {
+        wanted.remove(name);
     })?;
-    drop(wanted);
-    if clean.is_empty() {
+    if query.head()? != head {
         return None;
     }
-    // 同时排除暂存区和工作区变更。禁用重命名配对后，每条记录只含一个路径。
-    let mut status = query(&[
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "-uno",
-        "--no-renames",
-        "--ignore-submodules=all",
-    ]);
-    run(&mut status, job, deadline, |field| {
-        if let Some(name) = field.get(3..).and_then(path_key) {
-            clean.remove(name.as_ref());
-        }
-        true
-    })?;
-    if clean.is_empty() {
-        return None;
-    }
-
-    // 每笔提交以空字段和提交时间开头，首个路径前有一个换行。收齐后立即停止遍历。
-    let mut log = query(&[
-        "log",
-        "--format=%x00%ct",
-        "--name-only",
-        "-z",
-        "-c",
-        "--no-renames",
-        "--no-show-signature",
-        "--no-ext-diff",
-        "--no-textconv",
-    ]);
-    let mut times = Times::new();
-    let mut header = false;
-    let mut first = false;
-    let mut time = None;
-    // 跟踪状态必须完整。历史按从新到旧遍历，中途停止仍可保留已确认的时间。
-    let _ = run(&mut log, job, deadline, |field| {
-        if field.is_empty() {
-            header = true;
-        } else if header {
-            header = false;
-            first = true;
-            time = std::str::from_utf8(field)
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok());
-        } else if let Some(seconds) = time {
-            let path = if first {
-                field.strip_prefix(b"\n").unwrap_or(field)
-            } else {
-                field
-            };
-            first = false;
-            if let Some(name) = path_key(path) {
-                if let Some(file) = clean.remove(name.as_ref()) {
-                    times.insert(file.to_owned(), seconds as f64 * 1000.);
-                }
-            }
-        }
-        !clean.is_empty()
-    });
-    Some(times)
+    Some(
+        cached
+            .into_iter()
+            .filter_map(|(name, seconds)| {
+                let file = wanted.remove(&name)?;
+                Some((file.to_owned(), seconds as f64 * 1000.))
+            })
+            .collect(),
+    )
 }
 
 pub fn folder_times<'a>(
     job: &Job,
     root: &Path,
     files: impl Iterator<Item = &'a Path>,
+    whole: bool,
 ) -> Option<Times> {
-    times(job.git.as_deref()?, Some(job), root, root, files)
+    times(job.git.as_deref()?, Some(job), root, root, files, whole)
 }
 
 pub fn file_time(git: &Path, path: &str, job: Option<&Job>) -> Option<f64> {
     let file = fs::canonicalize(path).ok()?;
     let files = std::iter::once(file.as_path());
-    times(git, job, file.parent()?, &file, files)?.remove(&file)
+    times(git, job, file.parent()?, &file, files, false)?.remove(&file)
 }

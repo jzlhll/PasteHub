@@ -333,6 +333,7 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to initialize ACompare");
+    git::init_cache(app.path().app_cache_dir().ok());
     #[cfg(target_os = "macos")]
     let stop_observing = observe_activation(app.handle().clone());
     let mut pending = serde_json::Value::Null;

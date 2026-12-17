@@ -501,6 +501,7 @@ pub fn scan(
     if rows.is_empty() {
         return Ok(());
     }
+    let unfiltered = scanner.masks.is_empty();
     let root_len = rows.partition_point(|row| row.parent.is_none());
     thread::scope(|scope| {
         // 两侧各查一次，当前线程继续分批比较文件，所有消息仍按扫描顺序发送。
@@ -512,7 +513,9 @@ pub fn scan(
                     .filter_map(move |row| row.sides[side].as_ref())
                     .filter(|entry| entry.kind != "folder" && entry.error.is_none())
                     .map(Entry::source);
-                scope.spawn(move || git::folder_times(job, root, files).unwrap_or_default())
+                scope.spawn(move || {
+                    git::folder_times(job, root, files, unfiltered).unwrap_or_default()
+                })
             })
         });
         let mut times = [git::Times::new(), git::Times::new()];
