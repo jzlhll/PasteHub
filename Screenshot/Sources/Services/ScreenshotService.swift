@@ -19,6 +19,7 @@ final class ScreenshotService {
     private var windows: [ScreenshotWindow] = []
     private var eventMonitor: Any?
     private var screenObserver: NSObjectProtocol?
+    private var appActivationObserver: NSObjectProtocol?
     private var activeView: ScreenshotOverlayView?
     private var previousApp: NSRunningApplication?
     private var isShowingPermission = false
@@ -54,7 +55,17 @@ final class ScreenshotService {
             return
         }
         previousApp = NSWorkspace.shared.frontmostApplication
-        NSApp.activate(ignoringOtherApps: true)
+        // 游戏保持前台时，切换到其他应用不会触发本应用的失活回调。
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let self,
+                      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.isActive, app != .current, app != self.previousApp else { return }
+                self.cancel()
+            }
+        }
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self else { return event }
             return self.handle(event)
@@ -145,9 +156,11 @@ final class ScreenshotService {
                 guard let view else { return }
                 self?.saveScreenshot(from: view)
             }
-            let window = ScreenshotWindow(contentRect: screen.frame, styleMask: .borderless,
+            let window = ScreenshotWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                                           backing: .buffered, defer: false, screen: screen)
             window.contentView = view
+            window.hidesOnDeactivate = false
+            window.becomesKeyOnlyIfNeeded = false
             window.backgroundColor = .black
             window.level = .screenSaver
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -222,10 +235,12 @@ final class ScreenshotService {
         eventMonitor = nil
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
+        if let appActivationObserver { NSWorkspace.shared.notificationCenter.removeObserver(appActivationObserver) }
+        appActivationObserver = nil
         for window in windows { window.orderOut(nil); window.close() }
         windows.removeAll()
         activeView = nil
-        previousApp?.activate()
+        if NSApp.isActive, previousApp != .current { previousApp?.activate() }
         previousApp = nil
     }
 
@@ -351,6 +366,7 @@ final class ScreenshotService {
         // 原生保存面板需要位于截图蒙层上方，取消保存后恢复编辑。
         for window in windows { window.level = .normal }
         panel.level = .screenSaver
+        NSApp.activate()
         panel.begin { [weak self, weak view] response in
             guard let self, self.savePanel === panel else { return }
             self.savePanel = nil
@@ -438,7 +454,7 @@ private enum ScreenshotError: LocalizedError {
     nonisolated var errorDescription: String? { String(localized: "没有可用的显示器，请检查显示器连接与截图权限。") }
 }
 
-private final class ScreenshotWindow: NSWindow {
+private final class ScreenshotWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
