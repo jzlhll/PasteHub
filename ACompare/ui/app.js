@@ -717,6 +717,7 @@ function createPage(tab, cfg) {
   if (page === 'settings') {
     state.modal = 'settings'
     app.innerHTML = sharedDialog()
+    installDeveloperMenu(tab, state, stopJob)
   } else if (page === 'home') {
     app.innerHTML = historyLayout()
     updateHomeBanners(app, cfg, homeStartup.gitSearchPending)

@@ -33,6 +33,10 @@ fn take_requests(app: AppHandle) -> Vec<(String, Vec<String>)> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Task {
+    GitBenchmark {
+        dir: PathBuf,
+        limit: usize,
+    },
     Scan {
         paths: [String; 2],
         ignore: bool,
@@ -54,6 +58,7 @@ enum Task {
 #[derive(Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "camelCase")]
 enum Output {
+    GitBenchmark(git::Benchmark),
     Entries(Vec<folder::Row>),
     Attributes(Vec<folder::ResultRow>),
     GitTimes {
@@ -85,6 +90,9 @@ impl Job {
     }
     fn execute(&self, task: Task, app: &AppHandle) -> Result<Output, String> {
         match task {
+            Task::GitBenchmark { dir, limit } => {
+                git::benchmark(self, &dir, limit).map(Output::GitBenchmark)
+            }
             Task::Scan {
                 paths,
                 ignore,

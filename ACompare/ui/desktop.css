@@ -294,3 +294,50 @@ footer {
     }
   }
 }
+
+.settings h2 {
+  position: relative;
+}
+.dev-trigger {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 4px 9px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--blue);
+}
+.dev-menu {
+  color: var(--ink);
+  border: 0;
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+.dev-menu::backdrop {
+  background: #10182836;
+  backdrop-filter: blur(1px);
+}
+.dev-menu input[type='number'] {
+  width: 6rem;
+}
+.dev-menu .dev-choose {
+  color: var(--blue);
+}
+.dev-menu .dev-dir {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.dev-menu output:not(:empty) {
+  display: block;
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--pane);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.65;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
+}

@@ -2,6 +2,7 @@ mod history;
 mod storage;
 
 use crate::Job;
+use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     borrow::Cow,
@@ -188,7 +189,7 @@ fn path_key(bytes: &[u8]) -> Option<Cow<'_, str>> {
     })
 }
 
-// 同一侧的仓库识别、工作区检查和历史查询共用超时预算。
+// 普通比较和开发者计时共用仓库范围、超时预算和历史解析逻辑。
 struct Query<'a> {
     git: &'a Path,
     stop: Option<&'a AtomicBool>,
@@ -367,4 +368,75 @@ pub fn file_time(git: &Path, path: &str, job: Option<&Job>) -> Option<f64> {
     let file = fs::canonicalize(path).ok()?;
     let files = std::iter::once(file.as_path());
     times(git, job, file.parent()?, &file, files, false)?.remove(&file)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Benchmark {
+    sampled: usize,
+    resolved: usize,
+    setup_ms: f64,
+    history_ms: f64,
+    total_ms: f64,
+    timed_out: bool,
+}
+
+// 固定按索引顺序取样，便于在同一目录重复测量。用户选择目录的时间不计入结果。
+pub fn benchmark(job: &Job, dir: &Path, limit: usize) -> Result<Benchmark, String> {
+    let git = job.git.as_deref().ok_or("请先在设置中配置 Git 路径")?;
+    if limit == 0 {
+        return Err("文件数必须大于零".into());
+    }
+    let dir = fs::canonicalize(dir).map_err(|e| format!("无法访问目录：{e}"))?;
+    let start = Instant::now();
+    let query = Query::new(git, Some(job), &dir, &dir)
+        .ok_or("无法识别 Git 工作区，请检查所选目录和 Git 路径")?;
+    let mut changed = HashSet::new();
+    query
+        .changes(|name| {
+            changed.insert(name.to_owned());
+        })
+        .ok_or("检查 Git 工作区状态失败或超时")?;
+
+    let mut sample = HashSet::new();
+    query
+        .run(&["ls-files", "--stage", "-z"], |entry| {
+            // 仅选择普通文件，跳过符号链接、子模块和冲突记录。
+            let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                return true;
+            };
+            if !entry.starts_with(b"100") || !entry[..tab].ends_with(b" 0") {
+                return true;
+            }
+            if let Some(name) = path_key(&entry[tab + 1..]) {
+                if !changed.contains(name.as_ref()) {
+                    sample.insert(name.into_owned());
+                }
+            }
+            sample.len() < limit
+        })
+        .ok_or("读取 Git 文件列表失败或超时")?;
+    let sampled = sample.len();
+    if sampled == 0 {
+        return Err("所选目录没有已跟踪且无本地改动的普通文件".into());
+    }
+    let history_start = Instant::now();
+    let result = query.history("HEAD", |name, _| {
+        sample.remove(name);
+        !sample.is_empty()
+    });
+    let end = Instant::now();
+    job.check()?;
+    let timed_out = result.is_none() && end >= query.deadline;
+    if result.is_none() && !timed_out {
+        return Err("读取 Git 提交历史失败，请检查仓库状态".into());
+    }
+    Ok(Benchmark {
+        sampled,
+        resolved: sampled - sample.len(),
+        setup_ms: (history_start - start).as_secs_f64() * 1000.,
+        history_ms: (end - history_start).as_secs_f64() * 1000.,
+        total_ms: (end - start).as_secs_f64() * 1000.,
+        timed_out,
+    })
 }
