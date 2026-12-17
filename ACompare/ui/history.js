@@ -7,6 +7,7 @@ function historyLayout(folderAction = 'folder', textAction = 'text') {
         ${button(textAction, glyph(false, 22, true) + '文件比较', 'new')}
       </div>
     </div>
+    <div class="home-banners" aria-live="polite"></div>
     <section class="recent">
       <div class="row"><h2 class="grow">最近比较</h2>
         <label class="search">${ico('search', 15)}<input type="search" placeholder="搜索记录" aria-label="搜索记录"></label>

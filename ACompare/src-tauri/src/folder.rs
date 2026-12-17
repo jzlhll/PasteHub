@@ -1,10 +1,11 @@
-use crate::{cache::Cache, store::Group, text, Job, Output};
+use crate::{cache::Cache, git, store::Group, text, Job, Output};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 use unicode_normalization::UnicodeNormalization;
@@ -171,7 +172,7 @@ impl Entry {
         Ok(())
     }
 
-    fn attributes(&self) -> Attributes {
+    fn attributes(&self, times: &git::Times) -> Attributes {
         let mut attrs = Attributes::default();
         if let Some(error) = &self.error {
             attrs.error = Some(error.clone());
@@ -187,7 +188,9 @@ impl Entry {
             Ok(m) if (self.kind == "folder" && m.is_dir())
                 || (self.kind != "folder" && m.is_file()) =>
             {
-                attrs.time = m.mtime() as f64 * 1000. + m.mtime_nsec() as f64 / 1e6;
+                attrs.time = times.get(self.source()).copied().unwrap_or_else(|| {
+                    m.mtime() as f64 * 1000. + m.mtime_nsec() as f64 / 1e6
+                });
                 if m.is_file() {
                     attrs.bytes = m.len();
                     attrs.stamp = Some(text::stamp(&m));
@@ -410,12 +413,11 @@ pub struct ResultRow {
 }
 
 impl Row {
-    fn compare(&self, cache: Option<&mut Cache>, job: &Job) -> ResultRow {
+    fn compare(&self, cache: &mut Cache, job: &Job, times: &[git::Times; 2]) -> ResultRow {
         let mut result = ResultRow {
-            sides: self
-                .sides
-                .each_ref()
-                .map(|e| e.as_ref().map(Entry::attributes)),
+            sides: std::array::from_fn(|i| {
+                self.sides[i].as_ref().map(|entry| entry.attributes(&times[i]))
+            }),
             content: None,
             binary: false,
         };
@@ -427,51 +429,56 @@ impl Row {
             let attrs = result.sides[i].as_ref()?;
             Some((entry.source().to_str()?, attrs.stamp.as_ref()?))
         };
-        let files = [file(0), file(1)];
-        // 智能比较在摘要缓存未命中时直接用首个数据块判型，避免额外打开文件。
-        if let (Some(cache), [Some(left), Some(right)]) = (cache, files) {
-            match cache.compare([left, right], job) {
-                Ok(None) => result.binary = true,
-                Ok(Some(equal)) => result.content = Some(Ok(equal)),
-                Err(error) => result.content = Some(Err(error)),
+        match [file(0), file(1)] {
+            [Some(left), Some(right)] => {
+                match cache.compare([left, right], job) {
+                    Ok(None) => result.binary = true,
+                    Ok(Some(equal)) => result.content = Some(Ok(equal)),
+                    Err(error) => result.content = Some(Err(error)),
+                }
             }
-            return result;
-        }
-
-        // 快速比较或仅单侧存在时，只探测名称不能确定类型的文件。
-        // 先检查整对文件的大小，任一侧超限都不读取另一侧。
-        if files.iter().flatten().any(|(_, stamp)| stamp.size > text::AUTO) {
-            return result;
-        }
-        let mut binary = 0;
-        for (path, stamp) in files.iter().flatten() {
-            if category(Path::new(path)) == "unknown" {
-                match text::is_text(path, stamp, job) {
-                    Ok(true) => {}
-                    Ok(false) => binary += 1,
-                    Err(error) => {
-                        result.content = Some(Err(format!("{path}：{error}")));
-                        return result;
+            [Some((path, stamp)), None] | [None, Some((path, stamp))] => {
+                // 单侧独有文件只需排除二进制内容。
+                if stamp.size <= text::AUTO && category(Path::new(path)) == "unknown" {
+                    match text::is_text(path, stamp, job) {
+                        Ok(is_text) => result.binary = !is_text,
+                        Err(error) => result.content = Some(Err(format!("{path}：{error}"))),
                     }
                 }
             }
-        }
-        if binary > 0 {
-            if binary == files.iter().flatten().count() {
-                result.binary = true;
-            } else {
-                result.content = Some(Err("一侧为文本，另一侧为二进制文件".into()));
-            }
+            [None, None] => {}
         }
         result
     }
+}
+
+// 只补发已比较行的 Git 时间，沿用目录扫描的行号和批次大小。
+fn send_git_times(job: &Job, rows: &[Row], times: &[git::Times; 2]) -> Result<(), String> {
+    let mut updates = Vec::new();
+    if times.iter().any(|map| !map.is_empty()) {
+        for (index, row) in rows.iter().enumerate() {
+            let values = std::array::from_fn(|side| {
+                times[side].get(row.sides[side].as_ref()?.source()).copied()
+            });
+            if values.iter().any(Option::is_some) {
+                updates.push((index, values));
+            }
+            if updates.len() == BATCH {
+                job.send(Output::GitTimes {
+                    updates: std::mem::take(&mut updates),
+                    done: false,
+                })?;
+            }
+        }
+    }
+    job.send(Output::GitTimes { updates, done: true })
 }
 
 pub fn scan(
     paths: [String; 2],
     ignore: bool,
     group: Option<Group>,
-    mut cache: Option<Cache>,
+    mut cache: Cache,
     job: &Job,
 ) -> Result<(), String> {
     let [left, right] = paths;
@@ -491,22 +498,46 @@ pub fn scan(
             .collect();
     }
     let rows = scanner.discover()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
     let root_len = rows.partition_point(|row| row.parent.is_none());
-    let mut batch = Vec::new();
-    let mut last = Instant::now();
-    for (i, row) in rows.into_iter().enumerate() {
-        job.check()?;
-        batch.push(row.compare(cache.as_mut(), job));
-        if i + 1 == root_len || batch.len() >= BATCH || last.elapsed() >= INTERVAL {
+    thread::scope(|scope| {
+        // 两侧各查一次，当前线程继续分批比较文件，所有消息仍按扫描顺序发送。
+        let mut queries = job.git.as_ref().map(|_| {
+            [0, 1].map(|side| {
+                let root = scanner.roots[side].source();
+                let files = rows
+                    .iter()
+                    .filter_map(move |row| row.sides[side].as_ref())
+                    .filter(|entry| entry.kind != "folder" && entry.error.is_none())
+                    .map(Entry::source);
+                scope.spawn(move || git::folder_times(job, root, files).unwrap_or_default())
+            })
+        });
+        let mut times = [git::Times::new(), git::Times::new()];
+        let mut batch = Vec::new();
+        let mut last = Instant::now();
+        for (i, row) in rows.iter().enumerate() {
+            job.check()?;
+            batch.push(row.compare(&mut cache, job, &times));
+            let end = i + 1;
+            let done = end == rows.len();
+            if !done && end != root_len && batch.len() < BATCH && last.elapsed() < INTERVAL {
+                continue;
+            }
             job.send(Output::Attributes(std::mem::take(&mut batch)))?;
             last = Instant::now();
+            if done {
+                cache.flush();
+            }
+            let ready = queries.take_if(|pair| done || pair.iter().all(|q| q.is_finished()));
+            if let Some(workers) = ready {
+                times = workers.map(|worker| worker.join().unwrap_or_default());
+                job.check()?;
+                send_git_times(job, &rows[..end], &times)?;
+            }
         }
-    }
-    if !batch.is_empty() {
-        job.send(Output::Attributes(batch))?;
-    }
-    if let Some(cache) = &mut cache {
-        cache.flush();
-    }
-    Ok(())
+        Ok(())
+    })
 }

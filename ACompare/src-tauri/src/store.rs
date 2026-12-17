@@ -30,6 +30,12 @@ pub struct HistoryRecord {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
+    #[serde(rename = "gitPath")]
+    git_path: String,
+    #[serde(rename = "gitSearchFailed")]
+    git_search_failed: bool,
+    #[serde(rename = "dismissedHomeBanners")]
+    dismissed_home_banners: std::collections::BTreeSet<String>,
     groups: Vec<Group>,
     selected: Option<String>,
     prefs: Value,
@@ -97,6 +103,13 @@ pub enum Action {
     },
     Preferences {
         prefs: Value,
+    },
+    DismissHomeBanner {
+        id: String,
+    },
+    GitPath {
+        path: String,
+        automatic: bool,
     },
     Rules {
         rules: Value,
@@ -169,8 +182,27 @@ pub fn config(app: AppHandle, change: Action) -> Result<Config, String> {
             }
         }
         Action::Preferences { prefs } => {
-            data.prefs = prefs;
+            // 首页可单独开启 Git 时间，只更新调用方提交的设置项。
+            if let Some(fields) = prefs.as_object() {
+                for (key, value) in fields {
+                    data.prefs[key.as_str()] = value.clone();
+                }
+            }
             data.trim_history();
+            event = Some("preferences-changed");
+        }
+        Action::DismissHomeBanner { id } => {
+            data.dismissed_home_banners.insert(id);
+        }
+        Action::GitPath { path, automatic } => {
+            // 自动查找期间用户可能已经在设置中指定了路径。
+            if automatic && (!data.git_path.is_empty() || data.git_search_failed) {
+                return Ok(data);
+            }
+            if automatic {
+                data.git_search_failed = path.is_empty();
+            }
+            data.git_path = path;
             event = Some("preferences-changed");
         }
         Action::Rules { rules } => {

@@ -1,6 +1,6 @@
 const statusLabel = {
   pending: '等待比较',
-  same: '属性相同',
+  same: '按当前规则文本相同',
   content: '文本内容不同',
   left: '仅左',
   right: '仅右',
@@ -8,7 +8,6 @@ const statusLabel = {
   error: '未比较',
   leftNew: '左新',
   rightNew: '右新',
-  size: '大小不同',
   different: '子项有差异',
 }
 
@@ -21,24 +20,21 @@ function entryError([left, right]) {
   return l ? '左侧 · ' + l : '右侧 · ' + r
 }
 
-function classify(row, p) {
+function classify(row, p, waitingForGit = false) {
   const [l, r] = row.sides
   if (l?.error || r?.error) return 'error'
   if (row.conflict) return 'conflict'
   if (row.content?.Err) return 'error'
   if (!l || !r) return l ? 'left' : 'right'
   if (row.folder) return 'same'
-  if (p.smart) {
-    if (row.content?.Ok === true) return 'same'
-    if (row.content?.Ok !== false) return 'error'
-  }
-  // 智能模式只在正文已确认不同时用时间区分新旧，不受快速模式的时间开关影响。
-  if ((p.smart || p.time) && Number.isFinite(l.time) && Number.isFinite(r.time)) {
+  if (row.content?.Ok === true) return 'same'
+  if (row.content?.Ok !== false) return 'error'
+  // 只有正文不同才区分新旧。
+  if (!waitingForGit && Number.isFinite(l.time) && Number.isFinite(r.time)) {
     const delta = l.time - r.time
     if (Math.abs(delta) > 1000 * p.tolerance) return delta > 0 ? 'leftNew' : 'rightNew'
   }
-  if (p.smart) return 'content'
-  return p.size && l.bytes !== r.bytes ? 'size' : 'same'
+  return 'content'
 }
 
 function folderSideColor(status, side) {
@@ -57,8 +53,9 @@ class FolderTree {
   compared = 0
   structureChanged = false
 
-  constructor(rules) {
+  constructor(rules, waitingForGit) {
     this.rules = rules
+    this.waitingForGit = waitingForGit
     this.started = performance.now()
     this.finished = null
   }
@@ -117,6 +114,22 @@ class FolderTree {
     }
   }
 
+  applyGitTimes({ updates, done }) {
+    for (const [index, times] of updates) {
+      const row = this.rows[index]
+      for (const [side, time] of times.entries()) {
+        if (time != null) row.sides[side].time = time
+      }
+    }
+    if (!done) return
+    this.waitingForGit = false
+    // 正文差异已经汇总到目录，只补充有差异的文件的新旧方向。
+    for (let i = 0; i < this.compared; i++) {
+      const row = this.rows[i]
+      if (row.status === 'content') this.evaluate(row)
+    }
+  }
+
   // 一个目录的最后一个子项完成时才汇总。每个节点在一次比较中只结算一次。
   complete(row) {
     while (row && !row.remaining) {
@@ -139,7 +152,7 @@ class FolderTree {
   }
 
   evaluate(row, children) {
-    row.status = classify(row, this.rules)
+    row.status = classify(row, this.rules, this.waitingForGit)
     row.bytes = row.sides.map((e) => e?.bytes ?? 0)
     if (row.branch) {
       for (const child of children) {
@@ -155,7 +168,7 @@ class FolderTree {
     }
     row.reason =
       row.content?.Err ||
-      (this.rules.smart && row.status === 'same' ? '按当前规则文本相同' : '') ||
+      (row.folder && row.status === 'same' ? '子项相同' : '') ||
       entryError(row.sides) ||
       (row.conflict
         ? '同名类型冲突或存在多个匹配项'
@@ -165,8 +178,7 @@ class FolderTree {
             : '类型待确认'
           : statusLabel[row.status])
     if (row.status === 'leftNew' || row.status === 'rightNew') {
-      if (this.rules.smart) row.reason = statusLabel.content + ' · ' + row.reason
-      else if (this.rules.size && row.bytes[0] !== row.bytes[1]) row.reason += ' · 大小不同'
+      row.reason = statusLabel.content + ' · ' + row.reason
     }
   }
 

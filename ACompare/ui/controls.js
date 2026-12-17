@@ -29,6 +29,7 @@ const displaySizes = [
 ]
 
 const icons = {
+  branch: 'M6 3v12m0 3c0-5 12-2 12-10M21 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
   folderOutline:
     'M3 6a1.5 1.5 0 0 1 1.5-1.5h5L12 7h7.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5Z',
   fileOutline:
@@ -88,19 +89,24 @@ function scanFooter(finished, count) {
   </footer>`
 }
 
-function updateScanProgress(footer, compared, total, smart) {
+function updateScanProgress(footer, compared, total, waitingForGit = false) {
   const label = footer.querySelector('.grow')
   if (!compared) {
     label.textContent = '正在列出目录 · 已发现 ' + total.toLocaleString('zh-CN') + ' 项'
     return
   }
   const track = footer.querySelector('.scan-track')
+  if (waitingForGit && compared === total) {
+    track.removeAttribute('aria-valuenow')
+    track.style.removeProperty('--progress')
+    label.textContent = '正在查询 Git 提交时间 · 已处理 ' + compared.toLocaleString('zh-CN') + ' 项'
+    return
+  }
   track.setAttribute('aria-valuemax', total)
   track.setAttribute('aria-valuenow', compared)
   track.style.setProperty('--progress', compared / total)
   label.textContent =
-    (smart ? '正在校验文本' : '正在比较属性') +
-    ' · ' +
+    '正在校验文本 · ' +
     compared.toLocaleString('zh-CN') +
     ' / ' +
     total.toLocaleString('zh-CN') +
@@ -289,28 +295,12 @@ function createControls(app, state) {
 
   function folderSettings() {
     const d = state.defaults.folder
-    const hint = d.smart
-      ? `正文不同时，时间差超过 ${Number(d.tolerance)} 秒则较新侧标红、较旧侧标灰，否则两侧标红。超过 10&nbsp;MB 时跳过校验。`
-      : '仅比较勾选的文件属性，不读取正文。'
     return `<h3>文件夹比较</h3>
-      <div class="seg display-size compare-mode" role="radiogroup" aria-label="比较方式">
-        <label><input type="radio" name="smart" value="smart" ${d.smart ? 'checked' : ''}>智能文本比较</label>
-        <label><input type="radio" name="smart" value="quick" ${d.smart ? '' : 'checked'}>快速比较</label>
+      <div class="box">
+        ${check('ignore', '忽略名称大小写', d.ignore, true)}
+        <label>时间容差<span class="grow"></span><input type="number" name="tolerance" min="0" step="1" value="${Number(d.tolerance)}"> 秒</label>
       </div>
-      <p class="footnote">${hint}</p>
-      <div class="box">${check('ignore', '忽略名称大小写', d.ignore)}
-      ${
-        d.smart
-          ? ''
-          : check('size', '比较文件大小', d.size) +
-            check('time', '比较修改时间', d.time) +
-            '<label class="indent">时间容差<span class="grow"></span><input type="number" name="tolerance" min="0" step="1" value="' +
-            d.tolerance +
-            '" ' +
-            (d.time ? '' : 'disabled') +
-            '> 秒</label>'
-      }
-      </div>`
+      <p class="footnote">按文本内容判断差异。正文不同时，时间差超过容差则标红较新侧，否则两侧标红。超过 10 MB 的文件跳过自动校验。</p>`
   }
 
   function filterPanel(filters) {
@@ -411,28 +401,11 @@ function createControls(app, state) {
     }
     if (name === 'displaySize') return applyDisplaySize(Number(field.value))
     const d = state.defaults.folder
-    if (name === 'smart') {
-      d.smart = field.value === 'smart'
-      app.querySelector('.folder-settings').innerHTML = folderSettings()
-      return
-    }
-    if (!Object.hasOwn(d, name)) {
-      state.settings[name] = type === 'checkbox' ? checked : Number(field.value)
-      return
-    }
-    if (name === 'tolerance') {
+    if (name === 'useGitTime') state.useGitTime = checked
+    else if (name === 'ignore') d.ignore = checked
+    else if (name === 'tolerance') {
       if (field.value && field.validity.valid) d.tolerance = field.valueAsNumber
-      return
-    }
-    if (!checked && ((name === 'size' && !d.time) || (name === 'time' && !d.size))) {
-      field.checked = true
-      field.setCustomValidity('文件大小和修改时间至少启用一项')
-      field.reportValidity()
-      field.setCustomValidity('')
-      return
-    }
-    d[name] = checked
-    if (!d.smart) app.querySelector('[name=tolerance]').disabled = !d.time
+    } else state.settings[name] = type === 'checkbox' ? checked : Number(field.value)
   }
 
   function updateFilterField(e) {
@@ -460,7 +433,19 @@ function createControls(app, state) {
       ${displaySizeOptions()}
       <h3>最近比较</h3><div class="box">${check('history', '记录最近比较', s.history, true)}${select('amount', '最多保留', amounts)}</div>
       <p class="footnote">仅在本机保存路径和比较时间，不保存文件内容。</p>
-      <div class="folder-settings">${folderSettings()}</div>
+      <h3>Git</h3>
+      <div class="box">
+        ${check('useGitTime', '使用 Git 提交时间', state.useGitTime, true)}
+        <div class="row git-path">
+          <label for="git-path">可执行文件路径</label>
+          <input class="grow" id="git-path" name="gitPath" type="text" spellcheck="false"
+            value="${attr(state.gitPath || '')}" placeholder="输入 Git 的完整路径" aria-describedby="git-help">
+          ${button('chooseGit', '选择…', 'action')}
+        </div>
+      </div>
+      <p class="footnote" id="git-help">开启后，无本地改动的已跟踪文件使用提交时间，其余文件使用磁盘时间。</p>
+      <p class="footnote hot" id="git-error" role="alert" hidden></p>
+      ${folderSettings()}
       <h3>文本显示</h3><div class="box">${check('numbers', '显示行号', s.numbers, true)}${check('overview', '显示差异概览', s.overview, true)}</div>`
     } else if (mode === 'manager') {
       content = groupManager()
@@ -484,7 +469,7 @@ function createControls(app, state) {
       content = `<div class="row">${glyph(false, 31, true)}<h2>文本比较规则</h2></div>
       <p class="intro">仅影响差异标记，显示和复制时保留原文。</p>
       <div class="box">${textChecks(state.rules.text)}</div>
-      <label class="row remember"><input name="remember" type="checkbox">同时设为默认规则，更新智能文本比较</label>
+      <label class="row remember"><input name="remember" type="checkbox">同时设为默认规则，更新文件夹比较</label>
       <div class="actions">${button('reset', '恢复默认', 'plain')}<span class="grow"></span>${button('close', '取消', 'action')}${button('apply', '应用', 'action primary')}</div>`
     }
     if (mode === 'settings') return `<section class="sheet settings">${content}</section>`

@@ -12,6 +12,7 @@ function toast(error) {
 window.addEventListener('unhandledrejection', (e) => toast(e.reason))
 
 const tabs = createTabs(createPage, () => openTab('settings').catch(toast))
+const homeStartup = new HomeStartup()
 
 async function openTab(page, paths = []) {
   tabs.open(page, paths, await config())
@@ -25,6 +26,7 @@ async function init() {
   const initial = await config()
   applyTheme(initial.prefs?.display?.theme)
   const home = tabs.open('home', [], initial)
+  homeStartup.onHomeOpened()
   const listen = window.__TAURI__.event.listen
   await listen('history-changed', () => {
     home.content.refreshPreferences().catch(toast)
@@ -32,7 +34,7 @@ async function init() {
   await listen('preferences-changed', async () => {
     const cfg = await config()
     for (const tab of tabs.recent) {
-      if (tab.page !== 'settings') tab.content.refreshPreferences(cfg).catch(toast)
+      tab.content.refreshPreferences(cfg).catch(toast)
     }
   })
   await current.onDragDropEvent(({ payload }) => tabs.active().content.drop(payload))

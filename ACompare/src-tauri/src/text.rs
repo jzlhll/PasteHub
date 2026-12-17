@@ -1,4 +1,4 @@
-use crate::{folder, Job};
+use crate::{folder, git, Job};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{capture_diff_slices_deadline, Algorithm, DiffTag};
@@ -44,8 +44,24 @@ pub fn inspect(path: &str) -> Result<Stamp, String> {
 }
 
 #[derive(Serialize)]
-pub struct Source {
+pub struct FileInfo {
     stamp: Stamp,
+    time: f64,
+}
+
+impl FileInfo {
+    pub fn new(path: &str, stamp: Stamp, git: Option<&Path>, job: Option<&Job>) -> Self {
+        let time = git
+            .and_then(|cmd| git::file_time(cmd, path, job))
+            .unwrap_or(stamp.time);
+        Self { stamp, time }
+    }
+}
+
+#[derive(Serialize)]
+pub struct Source {
+    #[serde(flatten)]
+    info: FileInfo,
     encoding: &'static str,
     content: String,
 }
@@ -317,7 +333,7 @@ pub fn compare(
             .ok_or_else(|| format!("{path}：二进制文件，无法比较文本"))?;
         let (encoding, content) = decode(&bytes).map_err(|e| format!("{path}：{e}"))?;
         Ok(Source {
-            stamp: stamps[i].clone(),
+            info: FileInfo::new(path, stamps[i].clone(), job.git.as_deref(), Some(job)),
             encoding,
             content: content.into_owned(),
         })

@@ -2,9 +2,12 @@ function createPage(tab, cfg) {
   const { app, page, paths } = tab
   const folder = page === 'folder'
   const state = {
+    get gitCommand() {
+      return this.useGitTime && this.gitPath ? this.gitPath : null
+    },
     settings: { history: true, amount: 30, theme: 'system', displaySize: 3, numbers: true, overview: true },
     defaults: {
-      folder: { smart: true, ignore: true, size: true, time: true, tolerance: 2 },
+      folder: { ignore: true, tolerance: 2 },
       text: textRules(),
     },
     rules: { text: {} },
@@ -25,6 +28,7 @@ function createPage(tab, cfg) {
     externalChange = '',
     dismissed = ''
   let historyView,
+    inspection,
     contextPath = '',
     contextFolders = null,
     contextRecord = null,
@@ -53,12 +57,15 @@ function createPage(tab, cfg) {
   } = createComparison(tab, state, groupTrigger, showNotice)
 
   function setPreferences(cfg) {
+    state.gitPath = cfg.gitPath
     const prefs = cfg.prefs || {}
     const display = prefs.display || {}
     for (const key of ['history', 'amount', 'theme', 'numbers', 'overview']) {
       if (key in display) state.settings[key] = display[key]
     }
-    Object.assign(state.defaults.folder, prefs.folder)
+    state.useGitTime = prefs.useGitTime === true
+    state.defaults.folder.ignore = prefs.folder?.ignore ?? true
+    state.defaults.folder.tolerance = prefs.folder?.tolerance ?? 2
     state.defaults.text = textRules(cfg.rules)
   }
   function showNotice() {
@@ -135,6 +142,7 @@ function createPage(tab, cfg) {
     if (tab.closed) return
     tab.rename()
     const align = !!newRules
+    const gitPath = state.gitCommand
     let prior = anchor()
     if (!align) externalChange = ''
     if (!paths.every(Boolean)) {
@@ -148,7 +156,7 @@ function createPage(tab, cfg) {
           paths,
           ignore: state.defaults.folder.ignore,
           group: state.activeGroup,
-          rules: state.defaults.folder.smart ? state.defaults.text : null,
+          rules: state.defaults.text,
         }
       : align
         ? {
@@ -162,7 +170,7 @@ function createPage(tab, cfg) {
     const output = new Channel()
     state.busy = output
     // 应用回到前台后在独立的树中接收分批结果，用户可以继续浏览上次完成的比较。
-    const tree = folder ? new FolderTree(state.defaults.folder) : null
+    const tree = folder ? new FolderTree(state.defaults.folder, !!gitPath) : null
     if (folder) {
       clearTimeout(folderTimer)
       if (!refresh) state.data = tree
@@ -180,7 +188,7 @@ function createPage(tab, cfg) {
       if (refresh) {
         const footer = app.querySelector('.scan-status')
         if (footer?.querySelector('.scan-track'))
-          updateScanProgress(footer, tree.compared, tree.rows.length, tree.rules.smart)
+          updateScanProgress(footer, tree.compared, tree.rows.length, tree.waitingForGit)
         return
       }
       if (tab.refreshFolder?.(prior) || state.position.top) prior = null
@@ -198,6 +206,13 @@ function createPage(tab, cfg) {
     }
     output.onmessage = ({ type, data: result }) => {
       if (output !== state.busy) return
+      if (type === 'gitTimes') {
+        tree.applyGitTimes(result)
+        if (!result.done) return
+        clearTimeout(folderTimer)
+        refreshTree()
+        return
+      }
       if (type === 'entries' || type === 'attributes') {
         const first = type === 'entries' ? !tree.rows.length : !tree.compared
         if (type === 'entries') tree.append(result)
@@ -243,10 +258,11 @@ function createPage(tab, cfg) {
         if (!align) dismissed = ''
         restoreAnchor(prior)
         setupCompare()
+        if (gitPath !== state.gitCommand) inspectChanges(true).catch(toast)
       }
       if (!align && !refresh) config('record', { page, paths }).catch(toast)
     }
-    invoke('start', { tab: tab.id, task, output }).catch(fail)
+    invoke('start', { tab: tab.id, task, git: gitPath, output }).catch(fail)
   }
   async function receive(items, side = 0) {
     // 单侧目录保留原来的左右位置，空侧等待用户选择。
@@ -275,60 +291,83 @@ function createPage(tab, cfg) {
       applyDisplaySize(level)
       if (state.data) state.position.top = (state.position.top / oldHeight) * rowHeight()
     }
-    if (page === 'settings') return
+    if (page === 'settings') {
+      const field = app.querySelector('[name=gitPath]')
+      if (field.value === state.gitPath) field.value = cfg.gitPath
+      state.gitPath = cfg.gitPath
+      state.useGitTime = cfg.prefs?.useGitTime === true
+      app.querySelector('[name=useGitTime]').checked = state.useGitTime
+      return
+    }
     if (state.modal) {
       deferred = true
       if (resized && state.data) setupCompare()
       return
     }
     if (page === 'home') {
+      updateHomeBanners(app, cfg, homeStartup.gitSearchPending)
       historyView.update(cfg.history)
       return
     }
+    const previousGit = state.gitCommand
     const before = { ...state.defaults.folder }
     const previousRules = state.defaults.text
     const { numbers, overview } = state.settings
     setPreferences(cfg)
+    const gitChanged = previousGit !== state.gitCommand
     const rules = state.defaults.folder
     const rulesChanged = Object.keys(textOptions).some(
       (key) => previousRules[key] !== state.defaults.text[key],
     )
-    if (
-      folder &&
-      (before.ignore !== rules.ignore || before.smart !== rules.smart || (rules.smart && rulesChanged))
-    ) {
+    if (folder && (before.ignore !== rules.ignore || rulesChanged)) {
       state.data = null
       compare()
       return
     }
+    if (folder && gitChanged && state.data) {
+      compare({ refresh: !!state.data.finished })
+      return
+    }
     const changed = folder
-      ? before.size !== rules.size || before.time !== rules.time || before.tolerance !== rules.tolerance
+      ? before.tolerance !== rules.tolerance
       : numbers !== state.settings.numbers || overview !== state.settings.overview
     if (folder && changed && state.data) state.data.recalculate()
     if (changed || resized) setupCompare()
+    if (!folder && gitChanged) await inspectChanges(true)
   }
-  async function inspectChanges() {
-    if (tab.closed || !app.isConnected || !state.data || state.busy || state.modal) return
+  async function inspectChanges(updateTimeOnly = false) {
+    if (tab.closed || (!updateTimeOnly && !app.isConnected) || !state.data || state.busy || state.modal) return
     if (folder) {
       if (state.data.finished) compare({ refresh: true })
       return
     }
     if (page !== 'text') return
     const previous = state.data.files.slice()
-    const results = await invoke('inspect', { paths })
-    if (state.busy || state.modal || previous.some((f, i) => f !== state.data?.files[i])) return
-    const current = JSON.stringify(results)
-    if (dismissed === current) return
+    const gitPath = state.gitCommand
+    const request = invoke('inspect', { paths, git: gitPath })
+    inspection = request
+    const results = await request
+    if (inspection !== request || tab.closed || state.busy || state.modal || gitPath !== state.gitCommand) return
+    if (previous.some((f, i) => f !== state.data?.files[i])) return
     const changed = results
       .map((r, i) => {
         const side = i ? '右侧' : '左侧'
         if (r.Err) return side + '无法读取，' + r.Err
-        const old = previous[i].stamp
-        return ['size', 'modified', 'changed', 'inode'].some((k) => old[k] !== r.Ok[k])
-          ? side + '文件已在外部修改'
-          : ''
+        const file = previous[i]
+        if (['size', 'modified', 'changed', 'inode'].some((k) => file.stamp[k] !== r.Ok.stamp[k]))
+          return side + '文件已在外部修改'
+        // 提交后磁盘文件可能完全没变。只更新时间，保留正文、选择和滚动位置。
+        if (file.time !== r.Ok.time) {
+          file.time = r.Ok.time
+          const time = app.querySelector(`.metadata [data-side="${i}"] time`)
+          if (time) time.textContent = dateTime(file.time)
+        }
+        return ''
       })
       .filter(Boolean)
+    if (updateTimeOnly) return
+    const current = JSON.stringify(results.map((r) => r.Ok?.stamp ?? r.Err))
+    if (dismissed === current) return
     externalChange = changed.join('，')
     dismissed = current
     showNotice()
@@ -363,9 +402,48 @@ function createPage(tab, cfg) {
       save.disabled = false
     }
   }
+  async function saveGitPath(field) {
+    const path = field.value.trim()
+    const error = app.querySelector('#git-error')
+    error.hidden = true
+    if (path) {
+      const valid = await invoke('resolve_git', { path })
+      if (field.value.trim() !== path) return
+      if (!valid) {
+        error.textContent = '无法执行 Git，请检查完整路径和执行权限。原设置已保留。'
+        error.hidden = false
+        return
+      }
+    }
+    field.value = path
+    await config('gitPath', { path, automatic: false })
+  }
   async function action(op, arg) {
     const n = Number(arg)
     switch (op) {
+      case 'dismissHomeBanner': {
+        const cfg = await config('dismissHomeBanner', { id: arg })
+        return updateHomeBanners(app, cfg, homeStartup.gitSearchPending)
+      }
+      case 'enableGitTime':
+      case 'gitSettings': {
+        if (op === 'enableGitTime') {
+          const cfg = await config('preferences', { prefs: { useGitTime: true } })
+          if (cfg.gitPath || !app.isConnected) return
+        }
+        await openTab('settings')
+        const field = tabs.active().app.querySelector('[name=gitPath]')
+        field.scrollIntoView({ block: 'center' })
+        field.focus()
+        return
+      }
+      case 'chooseGit': {
+        const path = await invoke('choose', { folder: false })
+        if (!path || tab.closed) return
+        const field = app.querySelector('[name=gitPath]')
+        field.value = path
+        return saveGitPath(field)
+      }
       case 'folder':
       case 'text':
         return openTab(op)
@@ -500,10 +578,15 @@ function createPage(tab, cfg) {
   }
   app.addEventListener('input', (e) => {
     if (page === 'settings') {
+      if (e.target.name === 'gitPath') {
+        app.querySelector('#git-error').hidden = true
+        return
+      }
       changeSetting(e.target)
-      config('preferences', { prefs: { display: state.settings, folder: state.defaults.folder } }).catch(
-        toast,
-      )
+      const prefs = e.target.name === 'useGitTime'
+        ? { useGitTime: state.useGitTime }
+        : { display: state.settings, folder: state.defaults.folder }
+      config('preferences', { prefs }).catch(toast)
     } else if (e.target.type === 'search') historyView.update()
     else if (state.modal === 'editor') {
       updateFilterField(e)
@@ -511,8 +594,12 @@ function createPage(tab, cfg) {
     }
   })
   app.addEventListener('change', (e) => {
+    if (e.target.name === 'gitPath') return saveGitPath(e.target).catch(toast)
     if (e.target.name === 'foldText') return changeTextView(e.target.checked)
     if (e.target.name === 'tolerance') e.target.value = state.defaults.folder.tolerance
+  })
+  app.addEventListener('keydown', (e) => {
+    if (e.target.name === 'gitPath' && e.key === 'Enter' && !e.isComposing) e.target.blur()
   })
   app.addEventListener('pointerdown', (e) => {
     if (!e.target.closest('#context')) app.querySelector('#context')?.remove()
@@ -632,6 +719,7 @@ function createPage(tab, cfg) {
     app.innerHTML = sharedDialog()
   } else if (page === 'home') {
     app.innerHTML = historyLayout()
+    updateHomeBanners(app, cfg, homeStartup.gitSearchPending)
     historyView = createHistory(app)
     historyView.update(cfg.history)
   } else compare()

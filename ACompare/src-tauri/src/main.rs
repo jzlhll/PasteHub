@@ -1,5 +1,6 @@
 mod cache;
 mod folder;
+mod git;
 mod store;
 mod text;
 
@@ -9,7 +10,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -36,7 +37,7 @@ enum Task {
         paths: [String; 2],
         ignore: bool,
         group: Option<store::Group>,
-        rules: Option<text::Rules>,
+        rules: text::Rules,
     },
     Text {
         paths: [String; 2],
@@ -55,12 +56,17 @@ enum Task {
 enum Output {
     Entries(Vec<folder::Row>),
     Attributes(Vec<folder::ResultRow>),
+    GitTimes {
+        updates: Vec<(usize, [Option<f64>; 2])>,
+        done: bool,
+    },
     Folder,
     Text(text::Comparison),
     Error(String),
 }
 
 pub struct Job {
+    git: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     output: Channel<Output>,
 }
@@ -85,9 +91,7 @@ impl Job {
                 group,
                 rules,
             } => {
-                let cache = rules
-                    .as_ref()
-                    .map(|r| cache::Cache::new(app.path().app_cache_dir().ok(), r));
+                let cache = cache::Cache::new(app.path().app_cache_dir().ok(), &rules);
                 folder::scan(paths, ignore, group, cache, self)?;
                 Ok(Output::Folder)
             }
@@ -115,8 +119,9 @@ fn cancel(app: AppHandle, tab: u32) {
 }
 
 #[tauri::command]
-fn start(app: AppHandle, tab: u32, task: Task, output: Channel<Output>) {
+fn start(app: AppHandle, tab: u32, task: Task, git: Option<PathBuf>, output: Channel<Output>) {
     let job = Job {
+        git: git.filter(|path| path.is_absolute()),
         stop: Arc::default(),
         output,
     };
@@ -179,8 +184,19 @@ async fn choose(folder: bool) -> Option<String> {
 }
 
 #[tauri::command]
-async fn inspect(paths: [String; 2]) -> Vec<Result<text::Stamp, String>> {
-    paths.iter().map(|p| text::inspect(p)).collect()
+async fn inspect(
+    paths: [String; 2],
+    git: Option<PathBuf>,
+) -> Result<Vec<Result<text::FileInfo, String>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let git = git.as_deref().filter(|p| p.is_absolute());
+        paths
+            .iter()
+            .map(|p| text::inspect(p).map(|stamp| text::FileInfo::new(p, stamp, git, None)))
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -306,6 +322,7 @@ fn main() {
         .manage(OpenRequests::default())
         .invoke_handler(tauri::generate_handler![
             store::config,
+            git::resolve_git,
             take_requests,
             check_paths,
             choose,

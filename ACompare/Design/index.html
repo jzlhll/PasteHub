@@ -10,6 +10,7 @@
 <script src="../ui/controls.js"></script>
 <script src="../ui/tabs.js"></script>
 <script src="../ui/history.js"></script>
+<script src="../ui/home-banner.js"></script>
 <script src="../ui/folder.js"></script>
 <script src="../ui/text-view.js"></script>
 <script>
@@ -37,7 +38,7 @@ function exampleRecords(){
   })
   return [...unique.values()].sort((a,b)=>b.time-a.time||b.i-a.i)
 }
-const initRules={folder:{smart:true,ignore:true,size:true,time:true,tolerance:2},text:textRules()}
+const initRules={folder:{ignore:true,tolerance:2},text:textRules()}
 const groups=[]
 const demoKey='acompare.demo.'+(location.hash.startsWith('#folder-')||location.hash==='#filter-groups'?'examples':'empty')
 let selectedId=null
@@ -53,6 +54,11 @@ function saveGroups(){
 }
 const settings={history:true,amount:30,overview:true,numbers:true,displaySize:3,theme:localStorage.getItem('acompare.demo.theme')||'system'}
 applyTheme(settings.theme)
+const demoGit={
+  path:'/usr/bin/git',
+  enabled:false,
+  dismissed:JSON.parse(localStorage.getItem('acompare.demo.dismissedHomeBanners')||'[]')
+}
 const removed=new Set()
 const tabs=createTabs(createDemo,()=>tabs.open('settings'))
 function openExample(i, view='', swapped=false){
@@ -68,12 +74,14 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     saveGroups()
   }
   const state={approved:false,removed,external:false,page:'home',modal:'',settings,groups,defaults:initRules,rules:{text:{...initRules.text}},collapsed:new Set(),expanded:new Set(),filter:false,selected:-1,folder:0,text:1,swapped:{folder:false,text:false},query:'',focus:-1}
+  state.gitPath=demoGit.path
+  state.useGitTime=demoGit.enabled
   const {applyDisplaySize,groupTrigger,closeGroupMenu,showGroupMenu,filtersFromForm,addMask,rulesForm,changeSetting,updateFilterField,sharedDialog}=createControls(app,state)
   const order=(list,type=state.page)=>state.swapped[type]?[...list].reverse():list
   const item=()=>historyRows[state[state.page]]
   const historyView=tab.page==='home'?createHistory(app,state.collapsed):null
   function head(folder){
-    return `<header><h1>${folder?(state.defaults.folder.smart?'智能文本比较':'快速比较'):'文件比较'}</h1>
+    return `<header><h1>${folder?'文件夹比较':'文件比较'}</h1>
     ${folder?'<div class="seg">'+button('all','全部',!state.filter?'on':'')+button('diff','仅差异',state.filter?'on':'')+'</div>':textFoldSwitch(state.filter)}
     <span class="divider"></span>${folder?groupTrigger():button('rules',ico('rules',17)+'规则')}${button('swap',ico('swap',17)+'交换')}${button('reload',ico('reload',17)+'重载')}</header>`
   }
@@ -295,6 +303,14 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     el.dataset.base=original;el.textContent=text
     clearTimeout(timer);timer=setTimeout(()=>el.textContent=original,1800)
   }
+  function showBanners(){
+    updateHomeBanners(app,{
+      prefs:{useGitTime:demoGit.enabled},
+      gitPath:demoGit.path,
+      gitSearchFailed:!demoGit.path,
+      dismissedHomeBanners:demoGit.dismissed,
+    })
+  }
   function paint(){
     if(tab.page==='settings'){
       state.modal='settings'
@@ -314,6 +330,7 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     if(app.querySelector('.scroll'))app.querySelector('.scroll').scrollTop=y
     const search=app.querySelector('[type=search]')
     if(search){
+      showBanners()
       search.value=state.query
       historyView.update(exampleRecords())
     }
@@ -344,6 +361,8 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     updateFilterField(e)
     if(e.target.type==='search'){state.query=e.target.value;historyView.update()}
     else if(state.modal==='settings'){
+      if(e.target.name==='gitPath'){demoGit.path=state.gitPath=e.target.value;return}
+      if(e.target.name==='useGitTime')demoGit.enabled=e.target.checked
       changeSetting(e.target)
       if(e.target.name==='theme')localStorage.setItem('acompare.demo.theme',state.settings.theme)
       if(e.target.name==='displaySize')localStorage.setItem('acompare.demo.displaySize',state.settings.displaySize)
@@ -361,6 +380,26 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     const b=e.target.closest('[data-do]')
     if(!b)return
     const [op,key]=b.dataset.do.split(':'),n=Number(key),page=state.page
+    if(op==='dismissHomeBanner'){
+      demoGit.dismissed.push(key)
+      localStorage.setItem('acompare.demo.dismissedHomeBanners',JSON.stringify(demoGit.dismissed))
+      return showBanners()
+    }
+    if(op==='enableGitTime'||op==='gitSettings'){
+      if(op==='enableGitTime'){
+        demoGit.enabled=true
+        showBanners()
+        if(demoGit.path)return
+      }
+      tabs.open('settings')
+      tabs.active().app.querySelector('[name=gitPath]').focus()
+      return
+    }
+    if(op==='chooseGit'){
+      demoGit.path=state.gitPath='/opt/homebrew/bin/git'
+      paint()
+      return
+    }
     if(op==='groups'){
       if(app.querySelector('#filter-menu'))closeGroupMenu()
       else {readGroups();showGroupMenu()}
@@ -629,7 +668,7 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     paint()
     if(view==='folder-progress'){
       app.querySelector('.scan-status').outerHTML=scanFooter(null,0)
-      updateScanProgress(app.querySelector('.scan-status'),4286,7115,state.defaults.folder.smart)
+      updateScanProgress(app.querySelector('.scan-status'),4286,7115)
     }
     if(view==='folder-filters')showGroupMenu()
     if(menuPreview){
@@ -646,6 +685,11 @@ function createDemo(tab,{i,view='',swapped=false}={}){
   init()
   return {
     showHistory(view){
+      if(view.startsWith('home-git-')){
+        demoGit.path=view==='home-git-found'||view==='home-git-ready'?'/usr/bin/git':''
+        demoGit.enabled=view==='home-git-configure'||view==='home-git-ready'
+        showBanners()
+      }
       historyView.update(view==='home-empty'?[]:exampleRecords())
       if(view==='home-unselected')historyView.select(-1)
     },
@@ -656,6 +700,10 @@ function createDemo(tab,{i,view='',swapped=false}={}){
     },
     reattach(){
       syncDisplaySize()
+      if(tab.page==='settings'){
+        state.useGitTime=demoGit.enabled
+        app.querySelector('[name=useGitTime]').checked=state.useGitTime
+      }
       if(!state.modal)paint()
     },
     syncDisplaySize,

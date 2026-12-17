@@ -69,6 +69,7 @@ function createComparison(tab, state, groupTrigger, showNotice) {
     const s = row.status
     const color = folderSideColor(s, k)
     const directory = entry.kind === 'folder'
+    const waiting = !directory && state.data.waitingForGit && !entry.error
     const icon =
       s === 'same'
         ? ico(directory ? 'folderOutline' : 'fileOutline', 17)
@@ -92,7 +93,7 @@ function createComparison(tab, state, groupTrigger, showNotice) {
       '</span></span><span>' +
       (s === 'pending' ? '' : entry.error ? '—' : byteLabel(row.bytes[k])) +
       '</span><span>' +
-      (s === 'pending' ? '' : entry.time ? dateTime(entry.time) : '—') +
+      (s === 'pending' ? '' : waiting ? '…' : entry.time ? dateTime(entry.time) : '—') +
       '</span></div>'
     )
   }
@@ -159,9 +160,9 @@ function createComparison(tab, state, groupTrigger, showNotice) {
   }
   function refreshScanProgress() {
     const footer = app.querySelector('.scan-status')
-    const { compared, rows, rules, finished } = state.data
+    const { compared, rows, finished } = state.data
     if (!finished) {
-      updateScanProgress(footer, compared, rows.length, rules.smart)
+      updateScanProgress(footer, compared, rows.length, state.data.waitingForGit)
     } else if (footer.querySelector('.scan-track')) {
       footer.outerHTML = scanFooter(finished, compared)
       app.querySelector('.scan-status').classList.add('just-finished')
@@ -192,9 +193,9 @@ function createComparison(tab, state, groupTrigger, showNotice) {
           (f, k) =>
             '<div class="row" data-side="' +
             k +
-            '">' +
-            dateTime(f.stamp.time) +
-            '　' +
+            '"><time>' +
+            dateTime(f.time) +
+            '</time>　' +
             byteLabel(f.stamp.size) +
             ' 字节<span class="grow"></span>' +
             (state.data.encoding_diff ? '<span class="hot">' + f.encoding + '</span>' : f.encoding) +
@@ -217,7 +218,7 @@ function createComparison(tab, state, groupTrigger, showNotice) {
     const toolbar =
       '<header>' +
       '<h1>' +
-      (folder ? (state.defaults.folder.smart ? '智能文本比较' : '快速比较') : '文件比较') +
+      (folder ? '文件夹比较' : '文件比较') +
       '</h1>' +
       mode +
       button('swap', ico('swap') + '交换') +
