@@ -68,7 +68,7 @@ def load_signing(path, app_name):
 def main():
     root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", choices=["PasteHub", "Screenshot"], default="PasteHub")
+    parser.add_argument("--app", choices=["PasteHub", "Screenshot", "ABar"], default="PasteHub")
     parser.add_argument("--resources-from", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--bundle-id")
@@ -102,7 +102,7 @@ def main():
     project = (project_root / (app_name + ".xcodeproj") / "project.pbxproj").read_text()
     minimum = re.search(r"MACOSX_DEPLOYMENT_TARGET = ([^;]+);", project).group(1)
     version = args.version or re.search(r"MARKETING_VERSION = ([^;]+);", project).group(1)
-    if has_screenshot_encoder and signing_path == legacy_signing:
+    if app_name != "PasteHub" and signing_path == legacy_signing:
         configured_bundle_id = default_bundle_id
     bundle_id = args.bundle_id or configured_bundle_id
     if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bundle_id):

@@ -1,0 +1,3 @@
+DEVELOPMENT_TEAM =
+PRODUCT_BUNDLE_IDENTIFIER = top.yayalu.ABar
+#include? "Secrets.xcconfig"
