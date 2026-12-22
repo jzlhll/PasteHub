@@ -62,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         anchor.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         divider = statusItem("ABar.Divider", position: 1, length: 1)
         divider.button?.isEnabled = false
-        tray.onDrop = { [weak self] item, destination in self?.drop(item, at: destination) }
+        tray.onSave = { [weak self] pinned, hidden in self?.save(pinned: pinned, hidden: hidden) }
         tray.onClick = { [weak self] item, right, point, view in
             self?.open(item, right: right, at: point, from: view)
         }
@@ -148,7 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refresh() {
         if #available(macOS 27, *) { return }
         guard checkPermissions() else { return }
-        guard !paused, !inMenu, work == nil, !tray.tracking, NSEvent.pressedMouseButtons == 0 else { return }
+        guard !paused, !inMenu, work == nil, !tray.hasChanges, !tray.tracking, NSEvent.pressedMouseButtons == 0 else { return }
         let presentation = NSApp.currentSystemPresentationOptions
         if !wantsPanel && (presentation.contains(.hideMenuBar) || presentation.contains(.autoHideMenuBar)),
            let window = anchor.button?.window, !NSScreen.screens.contains(where: { $0.frame.contains(window.frame) }) {
@@ -171,10 +171,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func update() async {
         guard let current = await readBar(), !Task.isCancelled else {
-            if !Task.isCancelled { layoutUnavailable() }
+            if !Task.isCancelled, !tray.tracking, !tray.hasChanges { layoutUnavailable() }
             return
         }
-        guard !paused, !tray.tracking, !inMenu else { return }
+        guard !paused, !tray.tracking, !tray.hasChanges, !inMenu else { return }
         if divider.length != expandedLength {
             // 有些应用在离屏后停止绘制，先保存仍在菜单栏中的图标。
             await refreshImages(current, beforeHiding: true)
@@ -202,7 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let beforeEntry = $0.pinned && $0.window.frame.midX < bar.anchor.frame.midX
             return ($0.pinned != pins.contains($0.key) || beforeEntry) && !blocked.contains($0.id)
         }
-        if !misplaced.isEmpty && !tray.tracking {
+        if !misplaced.isEmpty && !tray.isVisible && !tray.tracking {
             tray.removeShields()
             presented = nil
             var state = bar
@@ -224,7 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             snapshot = state
         }
-        guard let latest = snapshot, !Task.isCancelled, !tray.tracking else { return }
+        guard let latest = snapshot, !Task.isCancelled, !tray.tracking, !tray.hasChanges else { return }
         guard latest.hasVisibleAnchor else {
             layoutUnavailable()
             return
@@ -308,64 +308,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func drop(_ item: BarItem, at destination: TrayPanel.Destination) {
+    private func save(pinned: [BarItem], hidden: [BarItem]) {
+        guard wantsPanel, tray.hasChanges, !paused, checkPermissions() else { return }
+        dismiss()
         perform { [weak self] in
-            guard let self, let before = await readBar(), !Task.isCancelled,
-                  let source = before.items.first(where: { $0.id == item.id && $0.key == item.key }) else { return }
-            var hidden = orderedHidden(before).map(\.key)
-            let pin: Bool
-            switch destination {
-            case .bar(let target, let after):
-                if target?.id == item.id { return }
-                pin = true
-                let neighbor = target ?? before.anchor
-                guard neighbor.id == before.anchor.id || before.items.contains(where: {
-                    $0.id == neighbor.id && $0.pinned
-                }) else { return }
-                tray.removeShields()
-                presented = nil
-                _ = await interaction.move(source, nextTo: neighbor, after: target == nil || after)
-                hidden.removeAll { $0 == item.key }
-            case .tray(let index):
-                pin = false
-                let old = hidden.firstIndex(of: source.key)
-                hidden.removeAll { $0 == item.key }
-                let slot = index - ((old ?? Int.max) < index ? 1 : 0)
-                hidden.insert(source.key, at: max(0, min(hidden.count, slot)))
-                if source.pinned {
-                    tray.removeShields()
-                    presented = nil
-                    _ = await interaction.move(source, nextTo: before.divider, after: false)
-                }
+            guard let self else { return }
+            let applied = await applyLayout(pinned: pinned, hidden: hidden)
+            if !applied, !Task.isCancelled, !paused, checkPermissions() {
+                alert("排列未完全应用", "部分图标已变化或无法移动，请重新打开 ABar 核对位置。")
             }
-            guard !Task.isCancelled, let updated = await readBar() else { return }
-            if updated.items.first(where: { $0.id == item.id })?.pinned == pin {
-                let live = Set(updated.items.map(\.key))
-                let visible = updated.items.filter(\.pinned)
-                pins = visible.map(\.key) + pins.filter { !live.contains($0) }
-                order = hidden + order.filter { !live.contains($0) }
-                defaults.set(pins, forKey: "pins")
-                defaults.set(order, forKey: "trayOrder")
-                blocked.remove(item.id)
-                // 系统允许图标之间留空隙，落点按最终相邻顺序判断。
-                note = nil
-                if case .bar(let target, let after) = destination {
-                    let ids = visible.map(\.id)
-                    let expected = target.flatMap { ids.firstIndex(of: $0.id) }.map { $0 + (after ? 1 : -1) }
-                    if ids.firstIndex(of: source.id) != (target == nil ? 0 : expected) {
-                        note = "未能移到指定位置"
-                    }
-                }
-            } else {
-                note = "移动失败，请重试"
-            }
-            snapshot = updated
-            display(updated)
         }
+    }
+
+    /// 先收纳腾出空间，再按最终顺序插入常驻项。只操作仍与预览一致的窗口。
+    private func applyLayout(pinned: [BarItem], hidden: [BarItem]) async -> Bool {
+        guard var bar = await readBar() else { return false }
+        let requested = pinned + hidden
+        let keys = Dictionary(uniqueKeysWithValues: requested.map { ($0.id, $0.key) })
+        func matches(_ item: BarItem) -> Bool { keys[item.id] == item.key }
+        let desired = pinned.map(\.id)
+        let toHide = bar.items.filter { $0.pinned && matches($0) && !desired.contains($0.id) }
+        for item in toHide {
+            guard !Task.isCancelled, !paused else { return false }
+            guard let source = bar.items.first(where: { $0.id == item.id && matches($0) && $0.pinned }) else { continue }
+            _ = await interaction.move(source, nextTo: bar.divider, after: false)
+            guard let updated = await readBar() else { return false }
+            bar = updated
+        }
+
+        // 差异中的插入项包含新常驻和重排项。其余图标保留原位，避免多余的模拟拖动。
+        let current = bar.items.filter {
+            $0.pinned && matches($0) && $0.window.frame.midX > bar.anchor.frame.midX
+        }.map(\.id)
+        for case let .insert(index, id, _) in desired.difference(from: current).insertions {
+            guard !Task.isCancelled, !paused else { return false }
+            guard let source = bar.items.first(where: { $0.id == id && matches($0) }) else { continue }
+            let placed = bar.items.filter { $0.pinned && matches($0) && $0.window.frame.midX > bar.anchor.frame.midX }
+            let previous = desired.prefix(index).reversed().compactMap { prior in
+                placed.first { $0.id == prior }
+            }.first
+            _ = await interaction.move(source, nextTo: previous?.window ?? bar.anchor, after: true)
+            guard let updated = await readBar() else { return false }
+            bar = updated
+        }
+
+        guard !Task.isCancelled, !paused, checkPermissions() else { return false }
+        snapshot = bar
+        let live = bar.items.filter { matches($0) }
+        let liveKeys = Set(live.map(\.key))
+        let visible = live.filter(\.pinned)
+        let concealed = Set(live.filter { !$0.pinned }.map(\.key))
+        let arranged = hidden.map(\.key).filter { concealed.contains($0) }
+        // 保存系统实际接受的结果，保留暂时退出的应用。移动失败的常驻项仍可从下栏找到。
+        pins = visible.map(\.key) + pins.filter { !liveKeys.contains($0) }
+        order = arranged + pinned.map(\.key).filter { concealed.contains($0) } + order.filter { !liveKeys.contains($0) }
+        defaults.set(pins, forKey: "pins")
+        defaults.set(order, forKey: "trayOrder")
+        blocked.subtract(live.map(\.id))
+        return live.count == requested.count && visible.map(\.id) == desired
+            && visible.allSatisfy { $0.window.frame.midX > bar.anchor.frame.midX }
     }
 
     private func open(_ item: BarItem, right: Bool, at point: CGPoint, from view: NSView) {
         guard wantsPanel, !inMenu, !paused, checkPermissions() else { return }
+        guard !tray.hasChanges else {
+            tray.showName("先保存或按 Esc 取消")
+            return
+        }
         let usePointer = NSEvent.modifierFlags.contains(.option)
         if item.isInputSource && !right && !usePointer {
             inMenu = true
@@ -385,7 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         perform { [weak self] in
             guard let self, wantsPanel, !Task.isCancelled, let bar = await readBar(),
-                  wantsPanel, !tray.tracking, !inMenu else { return }
+                  wantsPanel, !tray.tracking, !tray.hasChanges, !inMenu else { return }
             guard let source = bar.items.first(where: { $0.id == item.id && $0.key == item.key }),
                   source.window.frame.size == item.window.frame.size else {
                 note = "图标已变化，请重新点击"
@@ -396,7 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !usePointer {
                 let before = interaction.openMenus(for: source)
                 let result = await interaction.activate(source, right: right, at: point)
-                guard !Task.isCancelled, !paused, wantsPanel, checkPermissions() else { return }
+                guard !Task.isCancelled, !paused, wantsPanel, !tray.hasChanges, !tray.tracking, checkPermissions() else { return }
                 let menuOpened = !interaction.openMenus(for: source).subtracting(before).isEmpty
                 switch result {
                 case .performed:

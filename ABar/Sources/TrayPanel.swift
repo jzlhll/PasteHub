@@ -164,16 +164,17 @@ private final class IconCell: NSView {
 
 /// 下拉面板随实际行数伸缩。常驻区同时提供被刘海或应用菜单挡住的图标入口。
 final class TrayPanel {
-    enum Destination {
-        case bar(StatusWindow?, after: Bool)
+    private enum Destination {
+        case bar(Int)
         case tray(Int)
     }
 
     var onClick: ((BarItem, Bool, CGPoint, NSView) -> Void)?
-    var onDrop: ((BarItem, Destination) -> Void)?
+    var onSave: (([BarItem], [BarItem]) -> Void)?
     var onOptions: ((NSButton) -> Void)?
     var tracking = false
     private(set) var dragging = false
+    private(set) var hasChanges = false
     var isVisible: Bool { panel.isVisible }
     var images = [CGWindowID: NSImage]() {
         didSet {
@@ -185,12 +186,15 @@ final class TrayPanel {
     private let ghost = TrayPanel.makePanel()
     private let grid = TopDownView()
     private let caption = NSTextField(labelWithString: "")
+    private let save = NSButton()
     private let options = NSButton()
     private let indicator = NSView()
     private var shields = [NSPanel]()
     private var cells = [IconCell]()
     private var pinned = [BarItem]()
     private var hidden = [BarItem]()
+    private var initialPinned = [CGWindowID]()
+    private var initialHidden = [CGWindowID]()
     private var bar = CGRect.zero
     private var anchor = CGRect.zero
     private var available = CGRect.zero
@@ -241,6 +245,15 @@ final class TrayPanel {
         caption.textColor = .white.withAlphaComponent(0.88)
         caption.lineBreakMode = .byTruncatingTail
         surface.addSubview(caption)
+        save.title = "保存"
+        save.target = self
+        save.action = #selector(saveClicked)
+        save.bezelStyle = .rounded
+        save.controlSize = .small
+        save.keyEquivalent = "s"
+        save.keyEquivalentModifierMask = .command
+        save.toolTip = "收起面板并应用排列，按 Esc 放弃更改"
+        surface.addSubview(save)
         options.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "选项")
         options.target = self
         options.action = #selector(optionsClicked)
@@ -254,6 +267,11 @@ final class TrayPanel {
     }
 
     @objc private func optionsClicked(_ sender: NSButton) { onOptions?(sender) }
+
+    @objc private func saveClicked() {
+        guard hasChanges, !tracking else { return }
+        onSave?(pinned, hidden)
+    }
 
     func original(for item: BarItem) -> NSImage? {
         guard let image = images[item.id], image.size == item.window.frame.size else { return nil }
@@ -269,10 +287,16 @@ final class TrayPanel {
     func present(anchor: CGRect, screen: NSScreen, pinned: [BarItem], hidden: [BarItem],
                  columns: Int, message: String?) {
         guard !tracking else { return }
+        self.columns = columns
+        if hasChanges {
+            layout()
+            return
+        }
         self.anchor = anchor
         self.pinned = pinned
         self.hidden = hidden
-        self.columns = columns
+        initialPinned = pinned.map(\.id)
+        initialHidden = hidden.map(\.id)
         self.message = message
         available = screen.visibleFrame
         let h = max(NSStatusBar.system.thickness, screen.frame.maxY - anchor.minY)
@@ -322,7 +346,9 @@ final class TrayPanel {
         let frame = CGRect(x: x, y: top - height, width: width, height: height)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
         options.frame = CGRect(x: width - 35, y: 3, width: 28, height: 26)
-        caption.frame = CGRect(x: 14, y: 8, width: width - 50, height: 16)
+        save.isHidden = !hasChanges
+        save.frame = CGRect(x: width - 92, y: 4, width: 56, height: 24)
+        caption.frame = CGRect(x: 14, y: 8, width: width - (hasChanges ? 110 : 50), height: 16)
         caption.alignment = .left
         showName(nil)
         grid.subviews.forEach { $0.removeFromSuperview() }
@@ -354,10 +380,10 @@ final class TrayPanel {
 
     private func destination(at point: CGPoint, preview: Bool = false) -> Destination? {
         if bar.contains(point) {
-            if let target = pinned.first(where: { $0.window.frame.flippedBetweenScreens.contains(point) }) {
-                return .bar(target.window, after: point.x >= target.window.frame.midX)
+            if let index = pinned.firstIndex(where: { $0.pinned && $0.window.frame.flippedBetweenScreens.contains(point) }) {
+                return .bar(index + (point.x >= pinned[index].window.frame.midX ? 1 : 0))
             }
-            return .bar(nil, after: false)
+            return .bar(0)
         }
         guard panel.frame.contains(point), let arrangement else { return nil }
         let p = grid.convert(panel.convertPoint(fromScreen: point), from: nil)
@@ -369,11 +395,7 @@ final class TrayPanel {
                                      y: marker.y + 6, width: 3, height: TrayLayout.step - 12)
             grid.addSubview(indicator)
         }
-        if inPinned {
-            if index < pinned.count { return .bar(pinned[index].window, after: false) }
-            return .bar(pinned.last?.window, after: true)
-        }
-        return .tray(index)
+        return inPinned ? .bar(index) : .tray(index)
     }
 
     func drag(_ item: BarItem, to point: CGPoint) {
@@ -388,11 +410,12 @@ final class TrayPanel {
         ghost.setFrame(CGRect(x: point.x - width / 2, y: point.y - 15, width: width, height: 30), display: true)
         if !ghost.isVisible { ghost.orderFrontRegardless() }
         indicator.removeFromSuperview()
+        let inPinned = pinned.contains { $0.id == item.id }
         switch destination(at: point, preview: true) {
         case .bar:
-            showName(item.pinned ? "放开以排序" : "放开以常驻")
+            showName(inPinned ? "放开以排序" : "放开以常驻")
         case .tray:
-            showName(item.pinned ? "放开以收纳" : "放开以排序")
+            showName(inPinned ? "放开以收纳" : "放开以排序")
         case nil:
             showName("放开以取消")
         }
@@ -404,7 +427,22 @@ final class TrayPanel {
         ghost.contentView = nil
         indicator.removeFromSuperview()
         showName(nil)
-        if let point, let dest = destination(at: point) { onDrop?(item, dest) }
+        guard let point, let dest = destination(at: point) else { return }
+        // 插入位置按移除前的网格计算。同一栏内向后移时，要扣除原来的位置。
+        let upper = pinned.firstIndex { $0.id == item.id }
+        let lower = hidden.firstIndex { $0.id == item.id }
+        if let upper { pinned.remove(at: upper) }
+        else if let lower { hidden.remove(at: lower) }
+        else { return }
+        switch dest {
+        case .bar(let index):
+            pinned.insert(item, at: index - ((upper ?? Int.max) < index ? 1 : 0))
+        case .tray(let index):
+            hidden.insert(item, at: index - ((lower ?? Int.max) < index ? 1 : 0))
+        }
+        hasChanges = pinned.map(\.id) != initialPinned || hidden.map(\.id) != initialHidden
+        message = nil
+        layout()
     }
 
     func removeShields() {
@@ -416,6 +454,7 @@ final class TrayPanel {
         guard isVisible || dragging || !shields.isEmpty else { return }
         tracking = false
         dragging = false
+        hasChanges = false
         ghost.orderOut(nil)
         ghost.contentView = nil
         removeShields()
