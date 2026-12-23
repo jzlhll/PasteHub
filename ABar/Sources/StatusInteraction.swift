@@ -5,11 +5,11 @@ import ApplicationServices
 final class StatusInteraction {
     let windows = StatusWindows()
     private let source = CGEventSource(stateID: .hidSystemState)
-    private let moveTag = (Int64(getpid()) << 32) | 0x41424152
+    private let eventTag = (Int64(getpid()) << 32) | 0x41424152
 
-    /// 系统转发的移动事件可能在松手后才到达，不能只靠面板的拖动状态过滤。
-    func isMoveEvent(_ event: NSEvent) -> Bool {
-        event.cgEvent?.getIntegerValueField(.eventSourceUserData) == moveTag
+    /// 系统可能延迟转发模拟拖动和点击，不能把它们当成用户在面板外点按。
+    func isSyntheticEvent(_ event: NSEvent) -> Bool {
+        event.cgEvent?.getIntegerValueField(.eventSourceUserData) == eventTag
     }
 
     private func event(_ type: CGEventType, at point: CGPoint, target: CGWindowID,
@@ -21,17 +21,16 @@ final class StatusInteraction {
         event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
         event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(target))
         event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(target))
-        if moving {
-            guard let windowField = CGEventField(rawValue: 0x33) else { return nil }
-            event.setIntegerValueField(.eventSourceUserData, value: moveTag)
-            event.setIntegerValueField(windowField, value: Int64(target))
-        } else {
+        guard let windowField = CGEventField(rawValue: 0x33) else { return nil }
+        event.setIntegerValueField(.eventSourceUserData, value: eventTag)
+        event.setIntegerValueField(windowField, value: Int64(target))
+        if !moving {
             event.setIntegerValueField(.mouseEventClickState, value: 1)
         }
         return event
     }
 
-    /// 系统托管的部分图标需要会话事件。只在指针被本次事件带到模拟坐标时立即还原。
+    /// 仅可见区域内的布局重试允许会话事件，且只还原被模拟事件带走的指针。
     private func postMove(_ event: CGEvent, to pid: pid_t, viaSession: Bool) {
         let original = viaSession ? CGEvent(source: nil)?.location : nil
         if viaSession { event.post(tap: .cgSessionEventTap) }
@@ -41,10 +40,15 @@ final class StatusInteraction {
         CGWarpMouseCursorPosition(original)
     }
 
+    enum MoveMode {
+        case layout, temporary, visibleRetry
+    }
+
     /// 收到系统实际布局更新后才返回成功。菜单栏从右向左布局，跨过目标时要补回自身宽度。
-    func move(_ item: BarItem, nextTo target: StatusWindow, after: Bool) async -> Bool {
+    func move(_ item: BarItem, nextTo target: StatusWindow, after: Bool, mode: MoveMode = .layout) async -> Bool {
         guard item.id != target.id else { return false }
-        for attempt in 0..<2 {
+        let attempts = mode == .visibleRetry ? 1...1 : 0...1
+        for attempt in attempts {
             guard !Task.isCancelled, Permissions().granted, NSEvent.pressedMouseButtons == 0,
                   let from = windows.frame(item.id), let to = windows.frame(target.id) else { return false }
             let edge = after ? to.maxX : to.minX
@@ -52,16 +56,24 @@ final class StatusInteraction {
             let movingRight = from.midX < to.midX
             let start = CGPoint(x: edge + (movingRight ? 0 : (after ? 1 : -1)), y: to.minY)
             let end = CGPoint(x: edge - (movingRight ? from.width : 0), y: to.minY)
+            // 临时操作和离屏移动只定向投递，避免系统把屏幕外坐标夹到左边缘。
+            let viaSession = mode != .temporary && attempt > 0 && NSScreen.screens.contains {
+                let screen = $0.frame.flippedBetweenScreens
+                return screen.contains(start) && screen.contains(end)
+            }
+            if mode == .visibleRetry && !viaSession { return false }
+            let pid = attempt == 0 || viaSession ? item.pid : item.window.owner
+            if attempt > 0 && !viaSession && pid == item.pid { return false }
             guard windows.frame(item.id) == from, windows.frame(target.id) == to,
-                  let down = event(.leftMouseDown, at: start, target: item.id, pid: item.pid, moving: true),
-                  let up = event(.leftMouseUp, at: end, target: target.id, pid: item.pid, moving: true) else { return false }
-            postMove(down, to: item.pid, viaSession: attempt > 0)
+                  let down = event(.leftMouseDown, at: start, target: item.id, pid: pid, moving: true),
+                  let up = event(.leftMouseUp, at: end, target: target.id, pid: pid, moving: true) else { return false }
+            postMove(down, to: pid, viaSession: viaSession)
             // 等系统开始处理这次拖动后再松开。取消也必须发出配对的抬起事件。
             for _ in 0..<16 {
                 try? await Task.sleep(for: .milliseconds(8))
                 if Task.isCancelled || windows.frame(item.id) != from { break }
             }
-            postMove(up, to: item.pid, viaSession: attempt > 0)
+            postMove(up, to: pid, viaSession: viaSession)
             for _ in 0..<14 {
                 if Task.isCancelled { return false }
                 try? await Task.sleep(for: .milliseconds(20))
@@ -82,51 +94,59 @@ final class StatusInteraction {
         return (rect, point)
     }
 
-    func activate(_ item: BarItem, right: Bool, at relative: CGPoint) async -> ItemSource.ActionResult {
+    func activate(_ item: BarItem, right: Bool, at relative: CGPoint, precise: Bool) async -> ItemSource.ActionResult {
         guard let (rect, point) = hit(item, at: relative) else { return .changed }
         let pid = item.pid
-        let wide = rect.width > TrayLayout.step
+        let wide = precise && rect.width > TrayLayout.step
         let worker = Task.detached(priority: .userInitiated) {
             ItemSource.activate(pid: pid, frame: rect, point: point, wide: wide, right: right)
         }
         return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
     }
 
-    /// 临时移出后按真实窗口的新位置还原点击点。
-    func click(_ item: BarItem, right: Bool, at relative: CGPoint, divider: CGWindowID) async -> Bool {
-        guard let (rect, point) = hit(item, at: relative), let split = windows.frame(divider) else { return false }
-        let location = CGPoint(x: point.x, y: rect.flippedBetweenScreens.maxY - (point.y - rect.minY))
+    func isVisible(_ item: BarItem, divider: CGWindowID) -> Bool {
+        guard let rect = windows.frame(item.id), let split = windows.frame(divider),
+              rect.minX >= split.maxX - 2 else { return false }
         let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, item.id) as? [[String: Any]]
-        guard rect.minX >= split.maxX - 2, info?.first?[kCGWindowIsOnscreen as String] as? Bool == true,
-              let screen = NSScreen.screens.first(where: { $0.frame.contains(location) }),
-              point.x >= (screen.auxiliaryTopRightArea?.minX ?? screen.frame.minX) else {
-            guard !right, rect.width > TrayLayout.step else { return false }
-            return await activate(item, right: right, at: relative) == .performed
+        let location = rect.flippedBetweenScreens
+        return info?.first?[kCGWindowIsOnscreen as String] as? Bool == true && NSScreen.screens.contains {
+            $0.frame.intersects(location) && location.maxX > ($0.auxiliaryTopRightArea?.minX ?? $0.frame.minX)
         }
-        guard windows.frame(item.id) == rect else { return false }
+    }
+
+    /// 临时移出后按真实窗口的新位置还原点击点。
+    func click(_ item: BarItem, right: Bool, at relative: CGPoint, divider: CGWindowID) -> Bool {
+        guard let (rect, point) = hit(item, at: relative), isVisible(item, divider: divider) else { return false }
+        let location = CGPoint(x: point.x, y: rect.flippedBetweenScreens.maxY - (point.y - rect.minY))
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(location) }),
+              point.x >= (screen.auxiliaryTopRightArea?.minX ?? screen.frame.minX),
+              windows.frame(item.id) == rect else { return false }
         guard let down = event(right ? .rightMouseDown : .leftMouseDown, at: point,
                                target: item.id, pid: item.pid, moving: false),
               let up = event(right ? .rightMouseUp : .leftMouseUp, at: point,
                              target: item.id, pid: item.pid, moving: false) else { return false }
-        down.post(tap: .cgSessionEventTap)
-        up.post(tap: .cgSessionEventTap)
+        // 直接投递给原应用，不移动真实指针，也不会点到 ABar 的菜单栏覆盖层。
+        down.postToPid(item.pid)
+        up.postToPid(item.pid)
         return true
     }
 
     /// 跟踪原菜单和弹窗的窗口号，避免选菜单的过程中把原图标移走。
-    func openMenus(for item: BarItem) -> Set<CGWindowID> {
+    func openMenus(for item: BarItem) -> [CGWindowID: CGRect] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                               kCGNullWindowID) as? [[String: Any]] ?? []
-        return Set(list.compactMap { entry -> CGWindowID? in
+        var menus = [CGWindowID: CGRect]()
+        for entry in list {
             guard let id = entry[kCGWindowNumber as String] as? CGWindowID, id != item.id,
-                  let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
                   let level = entry[kCGWindowLayer as String] as? Int32,
                   let bounds = entry[kCGWindowBounds as String] as? [String: Any],
-                  let height = bounds["Height"] as? CGFloat, height > 12,
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.height > 12,
                   level == CGWindowLevelForKey(.popUpMenuWindow) ||
-                    (level > CGWindowLevelForKey(.normalWindow) && height > 40 &&
-                        (pid == item.pid || pid == item.window.owner)) else { return nil }
-            return id
-        })
+                    (level > CGWindowLevelForKey(.normalWindow) && rect.height > 40 &&
+                        (pid == item.pid || pid == item.window.owner)) else { continue }
+            menus[id] = rect
+        }
+        return menus
     }
 }

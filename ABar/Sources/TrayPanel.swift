@@ -21,7 +21,6 @@ private final class IconCell: NSView {
     private var hovered = false
     private var picture: NSImage?
     private var imageRect = CGRect.zero
-    private var hasOriginal = false
     private var speed: String?
     private var tracking: NSTrackingArea?
 
@@ -34,37 +33,31 @@ private final class IconCell: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(item.name)
-        updateImage()
+        if !overlay { picture = item.icon }
+        updateSpeed()
     }
 
     required init?(coder: NSCoder) { nil }
     override var isOpaque: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func updateImage() {
+    func updateSpeed() {
         guard let tray, !overlay else { return }
         speed = tray.speeds[item.speedTarget]
         setAccessibilityValue(speed)
-        if speed != nil {
-            picture = item.fallbackIcon
-            needsDisplay = true
-            return
-        }
-        let original = tray.original(for: item)
-        hasOriginal = original != nil
-        picture = original ?? item.fallbackIcon
-        let size = hasOriginal ? item.window.frame.size : picture?.size ?? CGSize(width: 22, height: 22)
-        let scale = min(1, bounds.width / size.width, bounds.height / size.height)
-        let w = size.width * scale
-        let h = size.height * scale
-        let rect = CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
+        let side = min(24, bounds.width, bounds.height)
+        let rect = CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
         imageRect = backingAlignedRect(rect, options: .alignAllEdgesNearest)
         needsDisplay = true
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { updateImage() }
+        if window == nil {
+            longPress?.cancel()
+            longPress = nil
+            origin = nil
+        }
     }
 
     override func updateTrackingAreas() {
@@ -129,25 +122,13 @@ private final class IconCell: NSView {
         context.restoreGState()
     }
 
-    /// 图像和命中共用同一矩形。传递左上角为原点的比例，移动真实窗口后再换算成屏幕坐标。
+    /// 只有真实菜单栏上的覆盖层可定位控制条的独立按钮，面板里的应用图标只代表整个状态项。
     private func click(_ event: NSEvent, right: Bool) {
         let point = convert(event.locationInWindow, from: nil)
         guard bounds.contains(point) else { return }
-        if !overlay && (speed != nil || item.isWiFi) {
-            tray?.onClick?(item, right, CGPoint(x: 0.5, y: 0.5), self)
-            return
-        }
-        let rect = overlay ? bounds : imageRect
-        if (!overlay && !hasOriginal) || !rect.contains(point) {
-            if item.window.frame.width <= TrayLayout.step {
-                tray?.onClick?(item, right, CGPoint(x: 0.5, y: 0.5), self)
-            } else if !hasOriginal && !overlay {
-                tray?.showName("暂时无法获取原图标")
-            }
-            return
-        }
-        let relative = CGPoint(x: (point.x - rect.minX) / rect.width,
-                               y: (rect.maxY - point.y) / rect.height)
+        let relative = overlay
+            ? CGPoint(x: point.x / bounds.width, y: 1 - point.y / bounds.height)
+            : CGPoint(x: 0.5, y: 0.5)
         tray?.onClick?(item, right, relative, self)
     }
 
@@ -196,7 +177,7 @@ private final class IconCell: NSView {
     }
 
     override func accessibilityPerformPress() -> Bool {
-        guard item.window.frame.width <= TrayLayout.step || speed != nil || item.isWiFi else { return false }
+        guard !overlay else { return false }
         tray?.onClick?(item, false, CGPoint(x: 0.5, y: 0.5), self)
         return true
     }
@@ -216,11 +197,6 @@ final class TrayPanel {
     private(set) var dragging = false
     private(set) var hasChanges = false
     var isVisible: Bool { panel.isVisible }
-    var images = [CGWindowID: NSImage]() {
-        didSet {
-            if isVisible { cells.forEach { $0.updateImage() } }
-        }
-    }
 
     private let panel = TrayPanel.makePanel(acceptsKeyboard: true)
     private let ghost = TrayPanel.makePanel()
@@ -231,7 +207,6 @@ final class TrayPanel {
     private let indicator = NSView()
     private var shields = [NSPanel]()
     private var cells = [IconCell]()
-    private var speedTask: Task<Void, Never>?
     fileprivate private(set) var speeds = [ItemSource.SpeedTarget: String]()
     private var pinned = [BarItem]()
     private var hidden = [BarItem]()
@@ -315,9 +290,17 @@ final class TrayPanel {
         onSave?(pinned, hidden)
     }
 
-    func original(for item: BarItem) -> NSImage? {
-        guard !item.isWiFi, let image = images[item.id], image.size == item.window.frame.size else { return nil }
-        return image
+    /// 原应用的弹窗可能低于系统菜单层级。降低面板层级，保留当前位置和内容。
+    func setOriginalMenuTarget(_ id: CGWindowID?) {
+        panel.level = id == nil ? .popUpMenu : .floating
+        for shield in shields {
+            guard let cell = shield.contentView as? IconCell else { continue }
+            shield.ignoresMouseEvents = cell.item.id == id
+        }
+    }
+
+    func isMenuBarOverlay(_ view: NSView) -> Bool {
+        (view as? IconCell)?.overlay == true
     }
 
     func showName(_ name: String?) {
@@ -359,27 +342,22 @@ final class TrayPanel {
             shields.append(shield)
         }
         panel.makeKeyAndOrderFront(nil)
-        if speedTask == nil {
-            speedTask = Task { [weak self] in
-                while let self, !Task.isCancelled, isVisible {
-                    let next = ContinuousClock.now.advanced(by: .seconds(1))
-                    await refreshSpeeds()
-                    try? await Task.sleep(until: next, clock: .continuous)
-                }
-            }
-        }
     }
 
-    private func refreshSpeeds() async {
+    func refreshSpeeds() async {
         let targets = cells.compactMap { $0.item.isWiFi ? nil : $0.item.speedTarget }
         guard !targets.isEmpty else { speeds.removeAll(); return }
         let worker = Task.detached(priority: .utility) { ItemSource.readSpeeds(targets) }
         let values = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
-        guard !Task.isCancelled, isVisible else { return }
+        guard !Task.isCancelled, isVisible, !tracking else { return }
         let previous = speeds
         speeds = values
+        if Set(previous.keys) != Set(values.keys) {
+            layout()
+            return
+        }
         for cell in cells where previous[cell.item.speedTarget] != values[cell.item.speedTarget] {
-            cell.updateImage()
+            cell.updateSpeed()
         }
     }
 
@@ -392,7 +370,8 @@ final class TrayPanel {
         var layout: TrayLayout
         // 只在行高总和超出屏幕时临时增加列数，不改变用户设置。
         repeat {
-            layout = TrayLayout(pinned: pinned, hidden: hidden, columns: count, maximumWidth: maxWidth)
+            layout = TrayLayout(pinned: pinned, hidden: hidden, columns: count, maximumWidth: maxWidth,
+                                speeds: speeds)
             if layout.hidden.bottom <= maxHeight || CGFloat(count) * TrayLayout.step >= maxWidth { break }
             count += 1
         } while true
@@ -466,11 +445,11 @@ final class TrayPanel {
         if !dragging {
             dragging = true
             let view = NSImageView()
-            view.image = original(for: item) ?? item.fallbackIcon
+            view.image = item.icon
             view.imageScaling = .scaleProportionallyUpOrDown
             ghost.contentView = view
         }
-        let width = min(grid.frame.width, max(30, item.window.frame.width))
+        let width: CGFloat = 30
         ghost.setFrame(CGRect(x: point.x - width / 2, y: point.y - 15, width: width, height: 30), display: true)
         if !ghost.isVisible { ghost.orderFrontRegardless() }
         indicator.removeFromSuperview()
@@ -515,8 +494,6 @@ final class TrayPanel {
     }
 
     func close() {
-        speedTask?.cancel()
-        speedTask = nil
         speeds.removeAll()
         guard isVisible || dragging || !shields.isEmpty else { return }
         tracking = false
@@ -528,7 +505,10 @@ final class TrayPanel {
         panel.orderOut(nil)
         grid.subviews.forEach { $0.removeFromSuperview() }
         cells.removeAll()
-        // 下次展开时重新获取控制条，避免操作上次收起前的播放状态。
-        images = images.filter { $0.value.size.width <= TrayLayout.step }
+        pinned.removeAll()
+        hidden.removeAll()
+        initialPinned.removeAll()
+        initialHidden.removeAll()
+        arrangement = nil
     }
 }

@@ -26,13 +26,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastPermissions: Permissions?
     private var work: Task<Void, Never>?
     private var pending: [() async -> Void] = []
-    private var timer: Timer?
+    private var panelRefresh: Task<Void, Never>?
     private var globalMonitor: Any?
     private var keyMonitor: Any?
-    private var keyHandler: EventHandlerRef?
-    private var shortcut: EventHotKeyRef?
     private var wantsPanel = false
     private var inMenu = false
+    private struct OriginalMenu {
+        let item: BarItem
+        let existing: Set<CGWindowID>
+        let returnTo: StatusWindow?
+    }
+    private var originalMenu: OriginalMenu? {
+        didSet {
+            if (oldValue == nil) != (originalMenu == nil) {
+                tray.setOriginalMenuTarget(originalMenu?.item.id)
+            }
+        }
+    }
     private var failures = 0
     private var blocked = Set<CGWindowID>()
     private var paused = false
@@ -67,19 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.open(item, right: right, at: point, from: view)
         }
         tray.onOptions = { [weak self] sender in self?.options(sender) }
-        registerShortcut()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, !self.inMenu, self.tray.isVisible, event.keyCode == kVK_Escape else { return event }
-            self.dismiss()
-            return nil
-        }
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
-        }
         if #available(macOS 27, *) {
             alert("当前系统暂不支持图标移动", "ABar 的菜单栏布局适用于 macOS 15 和 26，已保持所有图标原样显示。")
         } else {
-            refresh()
+            restoreLayout()
         }
     }
 
@@ -93,35 +94,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        timer?.invalidate()
         work?.cancel()
         dismiss()
         divider.length = 1
-        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-        if let shortcut { UnregisterEventHotKey(shortcut) }
-        if let keyHandler { RemoveEventHandler(keyHandler) }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !tray.isVisible { togglePanel() }
+        if !wantsPanel { togglePanel() }
         return true
     }
 
-    private func registerShortcut() {
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: OSType(kEventHotKeyPressed))
-        guard InstallEventHandler(GetApplicationEventTarget(), { _, _, context in
-            guard let context else { return OSStatus(eventNotHandledErr) }
-            let delegate = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
-            Task { @MainActor in delegate.togglePanel() }
-            return noErr
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &keyHandler) == noErr else { return }
-        let id = EventHotKeyID(signature: OSType(0x41424152), id: 1)
-        RegisterEventHotKey(UInt32(kVK_ANSI_B), UInt32(controlKey | optionKey | cmdKey), id,
-                            GetApplicationEventTarget(), 0, &shortcut)
-    }
-
     @objc private func toggle(_ sender: NSStatusBarButton) {
-        if let event = NSApp.currentEvent, interaction.isMoveEvent(event) { return }
+        if let event = NSApp.currentEvent, interaction.isSyntheticEvent(event) { return }
         if NSApp.currentEvent?.type == .rightMouseUp { options(sender) } else { togglePanel() }
     }
 
@@ -132,29 +116,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if paused { options(anchor.button); return }
         wantsPanel = true
         note = nil
-        refresh()
+        perform { [weak self] in
+            guard let self, wantsPanel else { return }
+            await update()
+        }
     }
 
     private func dismiss() {
+        panelRefresh?.cancel()
+        panelRefresh = nil
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
         if let globalMonitor {
             NSEvent.removeMonitor(globalMonitor)
             self.globalMonitor = nil
         }
         wantsPanel = false
+        originalMenu = nil
         presented = nil
         tray.close()
     }
 
-    private func refresh() {
-        if #available(macOS 27, *) { return }
-        guard checkPermissions() else { return }
-        guard !paused, !inMenu, work == nil, !tray.hasChanges, !tray.tracking, NSEvent.pressedMouseButtons == 0 else { return }
-        let presentation = NSApp.currentSystemPresentationOptions
-        if !wantsPanel && (presentation.contains(.hideMenuBar) || presentation.contains(.autoHideMenuBar)),
-           let window = anchor.button?.window, !NSScreen.screens.contains(where: { $0.frame.contains(window.frame) }) {
-            return
-        }
+    /// 仅启动或恢复收纳时执行一次。其余时间由打开面板触发布局校验。
+    private func restoreLayout() {
+        guard !paused, checkPermissions() else { return }
         perform { [weak self] in await self?.update() }
+    }
+
+    /// 展开时共用一个刷新任务。初次排列已经由打开操作读取，只需补充动态文字。
+    private func startPanelRefresh() {
+        guard panelRefresh == nil, wantsPanel, tray.isVisible else { return }
+        panelRefresh = Task { [weak self] in
+            var first = true
+            while let self, !Task.isCancelled, wantsPanel, tray.isVisible {
+                let next = ContinuousClock.now.advanced(by: .seconds(1))
+                if !inMenu, !tray.tracking, checkPermissions() {
+                    if !first, let menu = originalMenu, !menuIsOpen(menu) {
+                        originalMenu = nil
+                        if menu.returnTo != nil {
+                            perform { [weak self] in await self?.returnItem(menu) }
+                            return
+                        }
+                    }
+                    if !first, originalMenu == nil, !tray.hasChanges { await update() }
+                    guard !Task.isCancelled, wantsPanel, tray.isVisible else { return }
+                    if !tray.tracking && !inMenu { await tray.refreshSpeeds() }
+                }
+                first = false
+                do { try await Task.sleep(until: next, clock: .continuous) }
+                catch { return }
+            }
+        }
     }
 
     private func readBar() async -> BarSnapshot? {
@@ -176,9 +190,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard !paused, !tray.tracking, !tray.hasChanges, !inMenu else { return }
         if divider.length != expandedLength {
-            // 有些应用在离屏后停止绘制，先保存仍在菜单栏中的图标。
-            await refreshImages(current, beforeHiding: true)
-            guard !Task.isCancelled, !paused, !tray.tracking, !inMenu, checkPermissions() else { return }
             divider.length = expandedLength
             try? await Task.sleep(for: .milliseconds(260))
             guard !Task.isCancelled, let collapsed = await readBar(),
@@ -207,8 +218,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             presented = nil
             var state = bar
             for item in misplaced {
-                guard !Task.isCancelled, !paused, !tray.tracking, !inMenu,
-                      NSEvent.pressedMouseButtons == 0 else { return }
+                guard !Task.isCancelled, !paused, !tray.tracking else { return }
+                if inMenu || NSEvent.pressedMouseButtons != 0 { break }
                 let success: Bool
                 if let index = pins.firstIndex(of: item.key) {
                     let placed = state.items.filter { $0.pinned && $0.window.frame.midX > state.anchor.frame.midX }
@@ -216,10 +227,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let neighbor = next?.window ?? placed.last?.window ?? state.anchor
                     success = await interaction.move(item, nextTo: neighbor, after: next == nil)
                 } else {
-                    success = await interaction.move(item, nextTo: state.divider, after: false)
+                    success = await hide(item, behind: state.divider)
                 }
                 if !success { blocked.insert(item.id) }
-                guard !Task.isCancelled, let updated = await readBar() else { return }
+                guard let updated = await readBar() else {
+                    if !Task.isCancelled, !paused, wantsPanel { dismiss() }
+                    return
+                }
                 state = updated
             }
             snapshot = state
@@ -235,10 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             order += additions
             defaults.set(order, forKey: "trayOrder")
         }
-        if wantsPanel {
-            if presented != latest { display(latest) }
-            await refreshImages(latest)
-        }
+        if wantsPanel, presented != latest { display(latest) }
     }
 
     private func layoutUnavailable() {
@@ -265,41 +276,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         presented = bar
         tray.present(anchor: rect, screen: screen, pinned: bar.items.filter(\.pinned),
                      hidden: orderedHidden(bar), columns: columns, message: note)
+        if keyMonitor == nil {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, !self.inMenu, self.tray.isVisible, event.keyCode == kVK_Escape else { return event }
+                self.dismiss()
+                return nil
+            }
+        }
         if globalMonitor == nil {
             globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
                 [weak self] event in
-                guard let self, !self.inMenu, !self.tray.tracking, !self.interaction.isMoveEvent(event) else { return }
+                guard let self, !self.inMenu, !self.tray.tracking, !self.interaction.isSyntheticEvent(event) else { return }
+                if let menu = self.originalMenu, let point = event.cgEvent?.location {
+                    if self.interaction.windows.frame(menu.item.id)?.contains(point) == true ||
+                        self.menuIsOpen(menu, at: point) { return }
+                }
                 self.dismiss()
             }
         }
     }
 
-    private func refreshImages(_ bar: BarSnapshot, beforeHiding: Bool = false) async {
-        guard checkPermissions() else { return }
-        let windows = bar.items.filter { !$0.isWiFi }.map(\.window)
-        let worker = Task.detached(priority: .utility) { IconCapture.images(windows) }
-        let images = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
-        guard !Task.isCancelled, beforeHiding || wantsPanel, !tray.tracking, checkPermissions() else { return }
-        var result = [CGWindowID: NSImage]()
-        for item in bar.items where !item.isWiFi {
-            guard interaction.windows.frame(item.id)?.size == item.window.frame.size else { continue }
-            let size = item.window.frame.size
-            if let image = images[item.id],
-               abs(CGFloat(image.width) * size.height - CGFloat(image.height) * size.width) <= 2 * max(size.width, size.height) {
-                result[item.id] = NSImage(cgImage: image, size: item.window.frame.size)
-            } else if item.window.frame.width <= TrayLayout.step {
-                result[item.id] = tray.original(for: item)
-            }
-        }
-        tray.images = result
-    }
-
     private func perform(_ operation: @escaping () async -> Void) {
         pending.append(operation)
         guard work == nil else { return }
+        // 取消只读刷新，防止它在点击、保存期间回写已过期的面板。
+        panelRefresh?.cancel()
+        panelRefresh = nil
         work = Task { [weak self] in
             guard let self else { return }
-            defer { work = nil }
+            defer {
+                work = nil
+                if !Task.isCancelled { startPanelRefresh() }
+            }
             while !pending.isEmpty && !Task.isCancelled && !paused && checkPermissions() {
                 let next = pending.removeFirst()
                 await next()
@@ -320,6 +328,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 系统托管项可能拒绝定向移动。仅在应用布局时短暂缩窄分隔项，在屏幕内重试。
+    private func hide(_ item: BarItem, behind split: StatusWindow) async -> Bool {
+        if await interaction.move(item, nextTo: split, after: false) { return true }
+        guard !Task.isCancelled, !paused, !tray.isVisible, !inMenu, checkPermissions(),
+              NSEvent.pressedMouseButtons == 0, divider.length == expandedLength,
+              let source = interaction.windows.frame(item.id),
+              let boundary = interaction.windows.frame(split.id) else { return false }
+        if source.midX < boundary.midX { return true }
+
+        divider.length = NSStatusBar.system.thickness
+        if await waitForDivider(split.id, expanded: false), !inMenu, !tray.isVisible,
+           let current = interaction.windows.frame(item.id),
+           let edge = interaction.windows.frame(split.id), current.midX > edge.midX {
+            _ = await interaction.move(item, nextTo: split, after: false, mode: .visibleRetry)
+        }
+        // 暂停和退出会自行恢复菜单栏，不能在取消后重新收纳。
+        guard !Task.isCancelled, !paused, checkPermissions() else { return false }
+        divider.length = expandedLength
+        guard await waitForDivider(split.id, expanded: true),
+              let current = interaction.windows.frame(item.id),
+              let edge = interaction.windows.frame(split.id) else { return false }
+        return current.midX < edge.midX
+    }
+
+    private func waitForDivider(_ id: CGWindowID, expanded: Bool) async -> Bool {
+        for _ in 0..<20 {
+            do { try await Task.sleep(for: .milliseconds(20)) }
+            catch { return false }
+            guard !paused, !Task.isCancelled else { return false }
+            if let rect = interaction.windows.frame(id),
+               expanded ? rect.width > 2000 : rect.width < 100 { return true }
+        }
+        return false
+    }
+
     /// 先收纳腾出空间，再按最终顺序插入常驻项。只操作仍与预览一致的窗口。
     private func applyLayout(pinned: [BarItem], hidden: [BarItem]) async -> Bool {
         guard var bar = await readBar() else { return false }
@@ -331,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for item in toHide {
             guard !Task.isCancelled, !paused else { return false }
             guard let source = bar.items.first(where: { $0.id == item.id && matches($0) && $0.pinned }) else { continue }
-            _ = await interaction.move(source, nextTo: bar.divider, after: false)
+            _ = await hide(source, behind: bar.divider)
             guard let updated = await readBar() else { return false }
             bar = updated
         }
@@ -376,16 +419,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let usePointer = NSEvent.modifierFlags.contains(.option)
+        let precise = tray.isMenuBarOverlay(view)
         if item.isInputSource && !right && !usePointer {
             inMenu = true
             let menu = InputSourceMenu()
             let result = withExtendedLifetime(menu) { menu.show(from: view) }
             inMenu = false
             switch result {
-            case .cancelled: return
-            case .selected:
-                dismiss()
-                return
+            case .cancelled, .selected: return
             case .failed:
                 tray.showName("切换失败，请打开原菜单")
                 return
@@ -393,82 +434,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         perform { [weak self] in
-            guard let self, wantsPanel, !Task.isCancelled, let bar = await readBar(),
+            guard let self, wantsPanel, !Task.isCancelled else { return }
+            if let previous = originalMenu {
+                guard !menuIsOpen(previous) else { return }
+                originalMenu = nil
+                await returnItem(previous)
+            }
+            guard wantsPanel, !Task.isCancelled, let bar = await readBar(),
                   wantsPanel, !tray.tracking, !tray.hasChanges, !inMenu else { return }
             guard let source = bar.items.first(where: { $0.id == item.id && $0.key == item.key }),
                   source.window.frame.size == item.window.frame.size else {
                 note = "图标已变化，请重新点击"
                 display(bar)
-                await refreshImages(bar)
                 return
             }
+            let existing = Set(interaction.openMenus(for: source).keys)
+            originalMenu = OriginalMenu(item: source, existing: existing, returnTo: nil)
             if !usePointer {
-                let before = interaction.openMenus(for: source)
-                let result = await interaction.activate(source, right: right, at: point)
+                let result = await interaction.activate(source, right: right, at: point, precise: precise)
                 guard !Task.isCancelled, !paused, wantsPanel, !tray.hasChanges, !tray.tracking, checkPermissions() else { return }
-                let menuOpened = !interaction.openMenus(for: source).subtracting(before).isEmpty
                 switch result {
-                case .performed:
-                    if !menuOpened && !right && source.window.frame.width > TrayLayout.step {
-                        await refreshImages(bar)
-                    } else {
-                        dismiss()
-                    }
-                    return
+                case .performed: return
                 case .unconfirmed:
-                    if menuOpened {
-                        dismiss()
-                    } else {
-                        tray.showName("响应未确认，可按住 ⌥ 点击")
-                    }
+                    tray.showName("响应未确认，可按住 ⌥ 点击")
                     return
                 case .changed:
+                    originalMenu = nil
                     tray.showName("图标已变化，请重新点击")
                     return
                 case .unsupported: break
                 }
             }
             guard !tray.tracking, !inMenu else { return }
-            dismiss()
+            let menu = OriginalMenu(item: source, existing: existing, returnTo: source.pinned ? nil : bar.divider)
+            originalMenu = menu
             if !source.pinned {
-                _ = await interaction.move(source, nextTo: bar.anchor, after: true)
+                // 临时放到入口旁，面板内仍保留原来的分区、位置和拖放顺序。
+                _ = await interaction.move(source, nextTo: bar.anchor, after: true, mode: .temporary)
                 try? await Task.sleep(for: .milliseconds(80))
             }
-            guard !Task.isCancelled, !paused, checkPermissions() else { return }
-            let before = interaction.openMenus(for: source)
-            var clicked = false
-            if !wantsPanel {
-                clicked = await interaction.click(source, right: right, at: point, divider: bar.divider.id)
+            guard !Task.isCancelled, !paused, wantsPanel, !inMenu, !tray.tracking, !tray.hasChanges,
+                  pending.isEmpty, checkPermissions() else {
+                originalMenu = nil
+                await returnItem(menu)
+                return
             }
-            if clicked && !source.pinned {
-                var appeared = false
-                var tick = 0
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(150))
-                    if Task.isCancelled || wantsPanel || paused { break }
-                    let open = interaction.openMenus(for: source).subtracting(before)
-                    if open.isEmpty && (appeared || tick >= 8) { break }
-                    appeared = appeared || !open.isEmpty
-                    tick += 1
-                }
+            // 面板只显示应用图标，不能盲点宽控制条的中心。展示原条后让用户选择按钮。
+            let showBar = !precise && source.window.frame.width > TrayLayout.step
+            let clicked = showBar
+                ? interaction.isVisible(source, divider: bar.divider.id)
+                : interaction.click(source, right: right, at: point, divider: bar.divider.id)
+            guard clicked else {
+                originalMenu = nil
+                await returnItem(menu)
+                if wantsPanel { tray.showName("无法打开，请拖到菜单栏") }
+                return
             }
-            guard !Task.isCancelled, !paused else { return }
-            if !source.pinned {
-                if let position = interaction.windows.frame(source.id),
-                   let split = interaction.windows.frame(bar.divider.id), position.midX > split.midX {
-                    _ = await interaction.move(source, nextTo: bar.divider, after: false)
-                }
+            guard !source.pinned else { return }
+            await waitForMenu(menu, showBar: showBar)
+        }
+    }
+
+    private func menuIsOpen(_ menu: OriginalMenu, at point: CGPoint? = nil) -> Bool {
+        interaction.openMenus(for: menu.item).contains { id, rect in
+            !menu.existing.contains(id) && (point.map { rect.contains($0) } ?? true)
+        }
+    }
+
+    /// 临时展示后短暂确认弹窗是否关闭。仍在使用时交给已展开面板的每秒刷新。
+    private func waitForMenu(_ menu: OriginalMenu, showBar: Bool) async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        var appeared = false
+        for tick in 1...20 {
+            let next = min(deadline, ContinuousClock.now.advanced(by: .milliseconds(150)))
+            do { try await Task.sleep(until: next, clock: .continuous) }
+            catch { return }
+            guard !paused, !Task.isCancelled else { return }
+            let open = menuIsOpen(menu)
+            if !open && (appeared || (!showBar && tick >= 8) || !pending.isEmpty) { break }
+            if open && !pending.isEmpty { return }
+            appeared = appeared || open
+            if tick == 20 || ContinuousClock.now >= deadline {
+                if open { return }
+                break
             }
-            if !clicked && !wantsPanel {
-                note = interaction.windows.frame(source.id)?.size == source.window.frame.size
-                    ? "无法打开，请拖到菜单栏" : "图标已变化，请重新点击"
-                wantsPanel = true
-            }
-            snapshot = await readBar()
-            if let snapshot, wantsPanel {
-                display(snapshot)
-                await refreshImages(snapshot)
-            }
+        }
+        originalMenu = nil
+        await returnItem(menu)
+    }
+
+    private func returnItem(_ menu: OriginalMenu) async {
+        guard let divider = menu.returnTo, !Task.isCancelled, !paused,
+              let position = interaction.windows.frame(menu.item.id),
+              let split = interaction.windows.frame(divider.id), position.midX > split.midX else { return }
+        let returned = await interaction.move(menu.item, nextTo: divider, after: false, mode: .temporary)
+        if !returned, wantsPanel, !Task.isCancelled {
+            tray.showName("未能收回图标，下次展开时重试")
         }
     }
 
@@ -495,13 +556,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             size.submenu = sizing
             menu.addItem(.separator())
             let permissions = Permissions()
-            let title = permissions.granted ? "检查必需权限…" : permissions.actionTitle + "…"
+            let title = permissions.granted ? "检查辅助功能权限…" : "授权辅助功能…"
             add(title, #selector(reviewPermissions(_:))).representedObject = permissions
             let login = add("登录时启动", #selector(toggleLogin))
             login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            menu.addItem(.separator())
-            let tip = shortcut == nil ? "快捷键不可用" : "展开或收起  ⌃⌥⌘B"
-            menu.addItem(withTitle: tip, action: nil, keyEquivalent: "")
         }
         _ = add("退出 ABar", #selector(quit))
         if let sender, sender.window?.isVisible == true {
@@ -521,7 +579,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pending.removeAll()
         work?.cancel()
         dismiss()
-        tray.images = [:]
         snapshot = nil
         divider.length = 1
         blocked.removeAll()
@@ -534,8 +591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if paused {
             stopCollecting()
         } else {
-            guard checkPermissions(bringForward: true) else { return }
-            Task { @MainActor in self.refresh() }
+            restoreLayout()
         }
     }
 
@@ -557,7 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.dismiss()
             if self.checkPermissions() {
-                self.alert("必需权限已开启", "ABar 已获得辅助功能和屏幕录制权限。")
+                self.alert("辅助功能已开启", "ABar 已获得辅助功能权限。")
             } else if displayed == self.lastPermissions {
                 self.requestPermission(displayed)
             } else {
@@ -566,7 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 定时刷新只在授权状态改变时显示引导。用户关闭后可通过菜单栏或快捷键继续。
+    /// 窗口关闭后不轮询权限，下一次点击入口时重新确认。
     private func checkPermissions(bringForward: Bool = false) -> Bool {
         let permissions = Permissions()
         let changed = permissions != lastPermissions
@@ -578,7 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !permissions.granted else { return true }
         if changed {
             stopCollecting()
-            let view = PermissionView(permissions: permissions, request: { [weak self] in
+            let view = PermissionView(request: { [weak self] in
                 self?.requestPermission(permissions)
             }, later: { [weak self] in
                 self?.permissionWindow?.close()
@@ -603,24 +659,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func requestPermission(_ displayed: Permissions) {
-        // 系统设置可能在点击前刚刚更新，不将对当前步骤的确认沿用到下一项。
-        guard !displayed.granted, displayed == Permissions() else { refresh(); return }
+        guard !displayed.granted, displayed == Permissions() else { restoreLayout(); return }
         permissionWindow?.orderOut(nil)
-        let pane: String
-        if !displayed.accessibility {
-            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
-            pane = "Accessibility"
-        } else {
-            _ = CGRequestScreenCaptureAccess()
-            pane = "ScreenCapture"
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        if AXIsProcessTrustedWithOptions(options as CFDictionary) {
+            restoreLayout()
+            return
         }
-        guard displayed == Permissions() else { refresh(); return }
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane),
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
               NSWorkspace.shared.open(url) else {
             showPermissionWindow()
-            let section = displayed.accessibility ? "屏幕与系统音频录制" : "辅助功能"
-            alert("无法打开系统设置", "请在“系统设置 → 隐私与安全性 → \(section)”中开启 ABar。")
+            alert("无法打开系统设置", "请在“系统设置 → 隐私与安全性 → 辅助功能”中开启 ABar。")
             return
         }
     }

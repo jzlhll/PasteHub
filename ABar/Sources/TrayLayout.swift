@@ -34,17 +34,21 @@ struct TrayLayout {
         let width: CGFloat
     }
 
-    private static func runs(_ items: [BarItem], normalWidth: CGFloat, limit: CGFloat) -> [Run] {
+    private static func runs(_ items: [BarItem], normalWidth: CGFloat, limit: CGFloat,
+                             speeds: [ItemSource.SpeedTarget: String]) -> [Run] {
+        func itemWidth(_ item: BarItem) -> CGFloat {
+            speeds[item.speedTarget] == nil ? step : min(112, max(88, item.window.frame.width))
+        }
         var runs = [Run]()
         var start = 0
         while start < items.count {
             var end = start + 1
-            var width = max(step, items[start].window.frame.width)
+            var width = itemWidth(items[start])
             var widths = [width]
             var hasWideItem = width > step
             if let pid = items[start].groupPID {
                 while end < items.count, items[end].groupPID == pid {
-                    let next = max(step, items[end].window.frame.width)
+                    let next = itemWidth(items[end])
                     hasWideItem = hasWideItem || next > step
                     if width + next > (hasWideItem ? limit : normalWidth) { break }
                     widths.append(next)
@@ -58,10 +62,11 @@ struct TrayLayout {
         return runs
     }
 
-    init(pinned: [BarItem], hidden: [BarItem], columns: Int, maximumWidth: CGFloat) {
+    init(pinned: [BarItem], hidden: [BarItem], columns: Int, maximumWidth: CGFloat,
+         speeds: [ItemSource.SpeedTarget: String]) {
         let normalWidth = min(maximumWidth, CGFloat(columns) * Self.step)
-        let upper = Self.runs(pinned, normalWidth: normalWidth, limit: maximumWidth)
-        let lower = Self.runs(hidden, normalWidth: normalWidth, limit: maximumWidth)
+        let upper = Self.runs(pinned, normalWidth: normalWidth, limit: maximumWidth, speeds: speeds)
+        let lower = Self.runs(hidden, normalWidth: normalWidth, limit: maximumWidth, speeds: speeds)
         let widest = (upper + lower).map(\.width).max() ?? 0
         let contentWidth = min(maximumWidth, max(normalWidth, ceil(widest)))
         width = contentWidth
@@ -75,7 +80,7 @@ struct TrayLayout {
                     y += Self.step
                     x = 0
                 }
-                // 超过常规列宽的控制条独占一行，不增加普通图标的列数。
+                // 超过常规列宽的网速项独占一行，不增加普通图标的列数。
                 let rowWidth = run.width > normalWidth ? min(run.width, contentWidth) : normalWidth
                 let inset = (contentWidth - rowWidth) / 2
                 for length in run.widths {

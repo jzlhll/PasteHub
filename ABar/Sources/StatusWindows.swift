@@ -32,10 +32,14 @@ struct BarItem: Identifiable, Equatable {
         ItemSource.SpeedTarget(id: id, pid: pid, frame: window.frame)
     }
 
-    var fallbackIcon: NSImage? {
-        if systemSymbol == nil, let icon = NSRunningApplication(processIdentifier: pid)?.icon?.copy() as? NSImage {
-            icon.size = NSSize(width: 24, height: 24)
-            return icon
+    var icon: NSImage? {
+        if systemSymbol == nil, let app = NSRunningApplication(processIdentifier: pid) {
+            // 菜单栏项有时由嵌套的 Helper 提供，优先取宿主应用的图标。
+            if let path = app.bundleURL?.path, let end = path.range(of: ".app/Contents/") {
+                let host = String(path[..<end.lowerBound]) + ".app"
+                return NSWorkspace.shared.icon(forFile: host)
+            }
+            if let icon = app.icon { return icon }
         }
         return NSImage(systemSymbolName: systemSymbol ?? "menubar.rectangle", accessibilityDescription: name)?
             .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))?
@@ -68,9 +72,12 @@ nonisolated struct ItemSource: Sendable {
         for pid in processes {
             if Task.isCancelled { break }
             for child in extras(pid) {
+                if Task.isCancelled { return result }
                 guard let frame = bounds(of: child) else { continue }
+                var owner: pid_t = 0
+                AXUIElementGetPid(child, &owner)
                 result.append(ItemSource(
-                    pid: pid, frame: frame,
+                    pid: owner > 0 ? owner : pid, frame: frame,
                     identifier: attribute(child, "AXIdentifier") as? String ?? "",
                     label: attribute(child, "AXDescription") as? String ?? ""
                 ))
@@ -247,6 +254,7 @@ final class StatusWindows {
     private let connection = StatusWindows.symbol("CGSMainConnectionID", Connection.self)?()
     private let menuList = StatusWindows.symbol("CGSGetProcessMenuBarWindowList", MenuList.self)
     private let getRect = StatusWindows.symbol("CGSGetScreenRectForWindow", GetRect.self)
+    private let hosts = Set(["com.apple.controlcenter", "com.apple.systemuiserver"])
     private var sources = [CGWindowID: ItemSource]()
     private var keys = [CGWindowID: String]()
     private var lastLookup = Date.distantPast
@@ -333,16 +341,22 @@ final class StatusWindows {
         sources = sources.filter { ids.contains($0.key) }
         keys = keys.filter { ids.contains($0.key) }
         if ids != previousIDs || (sources.count < ids.count && Date().timeIntervalSince(lastLookup) > 20) {
-            let pids = NSWorkspace.shared.runningApplications.filter {
+            let apps = NSWorkspace.shared.runningApplications.filter {
                 !$0.isTerminated && $0.processIdentifier != getpid()
-            }.map(\.processIdentifier)
+            }
+            let hostPIDs = Set(apps.filter { hosts.contains($0.bundleIdentifier?.lowercased() ?? "") }.map(\.processIdentifier))
+            let pids = apps.map(\.processIdentifier)
             let worker = Task.detached(priority: .utility) { ItemSource.read(pids) }
             let entries = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, frame(split.id) == split.frame, frame(button.id) == button.frame else { return nil }
             for w in candidates where frame(w.id) == w.frame {
-                if let source = entries.first(where: {
+                // 同一位置可能同时有控制中心的代理项和原应用的状态项，优先使用原应用。
+                let matches = entries.filter {
                     abs($0.frame.midX - w.frame.midX) < 2 && abs($0.frame.midY - w.frame.midY) < 3
-                }) { sources[w.id] = source }
+                }
+                if let source = matches.first(where: { !hostPIDs.contains($0.pid) }) ?? matches.first {
+                    sources[w.id] = source
+                }
             }
             previousIDs = ids
             lastLookup = Date()
@@ -359,7 +373,7 @@ final class StatusWindows {
             let bundle = app?.bundleIdentifier ?? "pid-\(pid)"
             let identifier = source?.identifier ?? ""
             let title = w.title.isEmpty ? identifier : w.title
-            let system = ["com.apple.controlcenter", "com.apple.systemuiserver"].contains(bundle.lowercased())
+            let system = hosts.contains(bundle.lowercased())
             if fixed.contains(title.lowercased()) || fixed.contains(identifier.lowercased()) { continue }
             let label = source?.label ?? ""
             let symbol = system ? symbolForControl(title: title, identifier: identifier, label: label) : nil
@@ -373,12 +387,14 @@ final class StatusWindows {
                 name = "Wi-Fi"
             } else if system && !label.isEmpty {
                 name = label
-            } else if system && title.hasPrefix("Item-") {
+            } else if system && (title.isEmpty || title.hasPrefix("Item-")) {
                 name = w.frame.width > TrayLayout.step ? "菜单栏控制条" : "菜单栏图标"
             } else {
                 name = system && !title.isEmpty ? title : app?.localizedName ?? title
             }
-            let base = bundle + "/" + (identifier.isEmpty ? title : identifier)
+            // 窗口名可能不可用。优先使用辅助功能标识，单个匿名图标沿用已有的 Item-0 布局键。
+            let fallback = symbol == "wifi" ? "com.apple.menuextra.wifi" : "Item-0"
+            let base = bundle + "/" + (identifier.isEmpty ? (title.isEmpty ? fallback : title) : identifier)
             if keys[w.id] == nil {
                 var key = base
                 var index = 1
@@ -390,51 +406,13 @@ final class StatusWindows {
             }
             // 系统宿主会托管互不相关的图标，不能仅按窗口所属进程合并。
             let groupPID = system ? nil : source?.pid
+            let anonymousBar = symbol == "menubar.rectangle" && w.frame.width > TrayLayout.step
+            let icon = anonymousBar ? "slider.horizontal.3" : symbol
             items.append(BarItem(window: w, pid: pid, groupPID: groupPID, key: keys[w.id] ?? base,
-                                 name: name.isEmpty ? "菜单栏图标" : name, systemSymbol: isInputSource ? "keyboard" : symbol,
+                                 name: name.isEmpty ? "菜单栏图标" : name, systemSymbol: isInputSource ? "keyboard" : icon,
                                  isInputSource: isInputSource,
                                  pinned: w.frame.midX > split.frame.midX))
         }
         return BarSnapshot(anchor: button, divider: split, items: items)
-    }
-}
-
-/// 仅截取单个状态项窗口。离屏窗口无法用显示器区域截图获得，旧接口不可用时回退到应用图标。
-nonisolated enum IconCapture {
-    private typealias Capture = @convention(c) (CGRect, CFArray, UInt32) -> Unmanaged<CGImage>?
-
-    static func images(_ windows: [StatusWindow]) -> [CGWindowID: CGImage] {
-        guard Permissions().granted,
-              let address = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImageFromArray") else { return [:] }
-        let capture = unsafeBitCast(address, to: Capture.self)
-        let options: CGWindowImageOption = [.boundsIgnoreFraming, .bestResolution]
-        var images = [CGWindowID: CGImage]()
-        for window in windows {
-            if Task.isCancelled { break }
-            var value = UnsafeRawPointer(bitPattern: UInt(window.id))
-            guard let ids = CFArrayCreate(nil, &value, 1, nil) else { continue }
-            // 部分离屏窗口在指定屏幕区域时返回透明图片，改用窗口自身的完整边界。
-            for bounds in [window.frame, CGRect.null] {
-                guard let image = capture(bounds, ids, options.rawValue)?.takeRetainedValue(),
-                      image.width > 1, image.height > 1, isVisible(image) else { continue }
-                images[window.id] = image
-                break
-            }
-        }
-        return images
-    }
-
-    private static func isVisible(_ image: CGImage) -> Bool {
-        // 保留整条的采样宽度，避免把稀疏的播放按钮压缩成透明像素。
-        let width = min(image.width, 1024)
-        var pixels = [UInt8](repeating: 0, count: width * 24 * 4)
-        return pixels.withUnsafeMutableBytes { bytes -> Bool in
-            guard let context = CGContext(data: bytes.baseAddress, width: width, height: 24, bitsPerComponent: 8,
-                                          bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue |
-                                              CGBitmapInfo.byteOrder32Big.rawValue) else { return true }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: 24))
-            return stride(from: 3, to: bytes.count, by: 4).contains { bytes[$0] > 20 }
-        }
     }
 }
