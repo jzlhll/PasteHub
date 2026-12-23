@@ -20,7 +20,6 @@ struct StatusWindow: Equatable {
 struct BarItem: Identifiable, Equatable {
     let window: StatusWindow
     let pid: pid_t
-    let groupPID: pid_t?
     let key: String
     let name: String
     let systemSymbol: String?
@@ -32,14 +31,27 @@ struct BarItem: Identifiable, Equatable {
         ItemSource.SpeedTarget(id: id, pid: pid, frame: window.frame)
     }
 
+    var hostBundlePath: String? {
+        guard let path = NSRunningApplication(processIdentifier: pid)?.bundleURL?.path,
+              let end = path.range(of: ".app/Contents/") else { return nil }
+        return String(path[..<end.lowerBound]) + ".app"
+    }
+
+    /// Helper 可以持有状态项，弹窗则由同一应用包中的其他进程创建。
+    var menuProcesses: Set<pid_t> {
+        var result: Set<pid_t> = [pid, window.owner]
+        guard let host = hostBundlePath else { return result }
+        for app in NSWorkspace.shared.runningApplications {
+            guard let path = app.bundleURL?.path, path == host || path.hasPrefix(host + "/Contents/") else { continue }
+            result.insert(app.processIdentifier)
+        }
+        return result
+    }
+
     var icon: NSImage? {
-        if systemSymbol == nil, let app = NSRunningApplication(processIdentifier: pid) {
-            // 菜单栏项有时由嵌套的 Helper 提供，优先取宿主应用的图标。
-            if let path = app.bundleURL?.path, let end = path.range(of: ".app/Contents/") {
-                let host = String(path[..<end.lowerBound]) + ".app"
-                return NSWorkspace.shared.icon(forFile: host)
-            }
-            if let icon = app.icon { return icon }
+        if systemSymbol == nil {
+            if let hostBundlePath { return NSWorkspace.shared.icon(forFile: hostBundlePath) }
+            if let icon = NSRunningApplication(processIdentifier: pid)?.icon { return icon }
         }
         return NSImage(systemSymbolName: systemSymbol ?? "menubar.rectangle", accessibilityDescription: name)?
             .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))?
@@ -86,7 +98,7 @@ nonisolated struct ItemSource: Sendable {
         return result
     }
 
-    private static func extras(_ pid: pid_t) -> [AXUIElement] {
+    static func extras(_ pid: pid_t) -> [AXUIElement] {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.06)
         guard let value = attribute(app, "AXExtrasMenuBar"),
@@ -96,7 +108,7 @@ nonisolated struct ItemSource: Sendable {
         return attribute(bar, "AXChildren") as? [AXUIElement] ?? []
     }
 
-    private static func bounds(of element: AXUIElement) -> CGRect? {
+    static func bounds(of element: AXUIElement) -> CGRect? {
         AXUIElementSetMessagingTimeout(element, 0.06)
         var position = CGPoint.zero
         var size = CGSize.zero
@@ -127,7 +139,7 @@ nonisolated struct ItemSource: Sendable {
         return result
     }
 
-    private static func matches(_ rect: CGRect, _ frame: CGRect) -> Bool {
+    static func matches(_ rect: CGRect, _ frame: CGRect) -> Bool {
         abs(rect.midX - frame.midX) < 2 && abs(rect.midY - frame.midY) < 3 && abs(rect.width - frame.width) < 4
     }
 
@@ -168,66 +180,7 @@ nonisolated struct ItemSource: Sendable {
         return lines
     }
 
-    enum ActionResult: Sendable {
-        case performed, unsupported, changed, unconfirmed
-    }
-
-    /// 只在没有发送动作或应用明确拒绝动作时回退。超时可能是原应用正在跟踪菜单。
-    static func activate(pid: pid_t, frame: CGRect, point: CGPoint, wide: Bool, right: Bool) -> ActionResult {
-        for root in extras(pid) {
-            guard !Task.isCancelled else { return .changed }
-            guard let rect = bounds(of: root), matches(rect, frame) else { continue }
-            let target: AXUIElement
-            let targetRect: CGRect
-            if wide {
-                guard let button = button(in: root, at: point, width: rect.width) else { return .unsupported }
-                (target, targetRect) = button
-            } else {
-                target = root
-                targetRect = rect
-            }
-            var names: CFArray?
-            guard AXUIElementCopyActionNames(target, &names) == .success,
-                  let actions = names as? [String] else { return .unsupported }
-            let preferred = right ? [kAXShowMenuAction] : [kAXPressAction, kAXShowMenuAction]
-            guard let action = preferred.first(where: actions.contains) else { return .unsupported }
-            guard bounds(of: root) == rect, bounds(of: target) == targetRect,
-                  !Task.isCancelled, Permissions().granted else { return .changed }
-            AXUIElementSetMessagingTimeout(target, 0.5)
-            switch AXUIElementPerformAction(target, action as CFString) {
-            case .success: return .performed
-            case .actionUnsupported, .notImplemented: return .unsupported
-            case .invalidUIElement: return .changed
-            default: return .unconfirmed
-            }
-        }
-        return .unsupported
-    }
-
-    /// 对宽控制条只操作落点对应的独立按钮，不能用整条的默认动作代替。
-    private static func button(in root: AXUIElement, at point: CGPoint, width: CGFloat) -> (AXUIElement, CGRect)? {
-        var parents = [root]
-        for _ in 0..<5 {
-            var next = [AXUIElement]()
-            for parent in parents {
-                guard let children = attribute(parent, "AXChildren") as? [AXUIElement] else { continue }
-                for child in children.prefix(48) {
-                    guard !Task.isCancelled else { return nil }
-                    guard let rect = bounds(of: child), rect.contains(point) else { continue }
-                    let role = attribute(child, "AXRole") as? String ?? ""
-                    if rect.width < width && ["AXButton", "AXCheckBox", "AXRadioButton"].contains(role) {
-                        return (child, rect)
-                    }
-                    next.append(child)
-                }
-            }
-            if next.isEmpty { break }
-            parents = next
-        }
-        return nil
-    }
-
-    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value
@@ -282,8 +235,10 @@ final class StatusWindows {
                   let layer = entry[kCGWindowLayer as String] as? Int32,
                   layer != CGWindowLevelForKey(.mainMenuWindow), let rect = frame(id),
                   rect.height < 100, rect.width > 0 else { return nil }
-            return StatusWindow(id: id, frame: rect, owner: owner,
-                                title: entry[kCGWindowName as String] as? String ?? "",
+            // 系统移动时会短暂创建副本，副本不能参与布局或接收操作。
+            let title = entry[kCGWindowName as String] as? String ?? ""
+            guard title != "System Status Item Clone" else { return nil }
+            return StatusWindow(id: id, frame: rect, owner: owner, title: title,
                                 onScreen: entry[kCGWindowIsOnscreen as String] as? Bool ?? false)
         }
     }
@@ -404,11 +359,9 @@ final class StatusWindows {
                 }
                 keys[w.id] = key
             }
-            // 系统宿主会托管互不相关的图标，不能仅按窗口所属进程合并。
-            let groupPID = system ? nil : source?.pid
             let anonymousBar = symbol == "menubar.rectangle" && w.frame.width > TrayLayout.step
             let icon = anonymousBar ? "slider.horizontal.3" : symbol
-            items.append(BarItem(window: w, pid: pid, groupPID: groupPID, key: keys[w.id] ?? base,
+            items.append(BarItem(window: w, pid: pid, key: keys[w.id] ?? base,
                                  name: name.isEmpty ? "菜单栏图标" : name, systemSymbol: isInputSource ? "keyboard" : icon,
                                  isInputSource: isInputSource,
                                  pinned: w.frame.midX > split.frame.midX))

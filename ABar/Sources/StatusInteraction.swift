@@ -21,10 +21,11 @@ final class StatusInteraction {
         event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
         event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(target))
         event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(target))
-        guard let windowField = CGEventField(rawValue: 0x33) else { return nil }
         event.setIntegerValueField(.eventSourceUserData, value: eventTag)
-        event.setIntegerValueField(windowField, value: Int64(target))
-        if !moving {
+        if moving {
+            guard let windowField = CGEventField(rawValue: 0x33) else { return nil }
+            event.setIntegerValueField(windowField, value: Int64(target))
+        } else {
             event.setIntegerValueField(.mouseEventClickState, value: 1)
         }
         return event
@@ -41,7 +42,7 @@ final class StatusInteraction {
     }
 
     enum MoveMode {
-        case layout, temporary, visibleRetry
+        case layout, visibleRetry
     }
 
     /// 收到系统实际布局更新后才返回成功。菜单栏从右向左布局，跨过目标时要补回自身宽度。
@@ -56,10 +57,11 @@ final class StatusInteraction {
             let movingRight = from.midX < to.midX
             let start = CGPoint(x: edge + (movingRight ? 0 : (after ? 1 : -1)), y: to.minY)
             let end = CGPoint(x: edge - (movingRight ? from.width : 0), y: to.minY)
-            // 临时操作和离屏移动只定向投递，避免系统把屏幕外坐标夹到左边缘。
-            let viaSession = mode != .temporary && attempt > 0 && NSScreen.screens.contains {
+            // 仅在同一屏幕的可见菜单栏内重试，绝不向会话投递屏幕外坐标。
+            let viaSession = attempt > 0 && NSScreen.screens.contains {
                 let screen = $0.frame.flippedBetweenScreens
-                return screen.contains(start) && screen.contains(end)
+                let left = $0.auxiliaryTopRightArea?.minX ?? screen.minX
+                return screen.contains(start) && screen.contains(end) && min(start.x, end.x) >= left
             }
             if mode == .visibleRetry && !viaSession { return false }
             let pid = attempt == 0 || viaSession ? item.pid : item.window.owner
@@ -84,24 +86,19 @@ final class StatusInteraction {
         return false
     }
 
-    /// 换歌导致尺寸变化时放弃旧坐标，防止误触相邻按钮。
-    private func hit(_ item: BarItem, at relative: CGPoint) -> (CGRect, CGPoint)? {
+    private func currentFrame(_ item: BarItem) -> CGRect? {
         guard Permissions().granted, !Task.isCancelled, let rect = windows.frame(item.id),
-              rect.size == item.window.frame.size,
-              (0...1).contains(relative.x), (0...1).contains(relative.y) else { return nil }
-        let point = CGPoint(x: rect.minX + min(rect.width - 0.5, max(0.5, rect.width * relative.x)),
-                            y: rect.minY + min(rect.height - 0.5, max(0.5, rect.height * relative.y)))
-        return (rect, point)
+              rect.size == item.window.frame.size else { return nil }
+        return rect
     }
 
-    func activate(_ item: BarItem, right: Bool, at relative: CGPoint, precise: Bool) async -> ItemSource.ActionResult {
-        guard let (rect, point) = hit(item, at: relative) else { return .changed }
-        let pid = item.pid
-        let wide = precise && rect.width > TrayLayout.step
-        let worker = Task.detached(priority: .userInitiated) {
-            ItemSource.activate(pid: pid, frame: rect, point: point, wide: wide, right: right)
-        }
-        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+    func access<T: Sendable>(_ item: BarItem, _ action: @escaping @Sendable (StatusActions) -> T) async -> T? {
+        guard let rect = currentFrame(item), rect == item.window.frame else { return nil }
+        let source = StatusActions(pid: item.pid, owner: item.window.owner, frame: rect)
+        let worker = Task.detached(priority: .userInitiated) { action(source) }
+        let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, windows.frame(item.id) == rect else { return nil }
+        return result
     }
 
     func isVisible(_ item: BarItem, divider: CGWindowID) -> Bool {
@@ -109,15 +106,18 @@ final class StatusInteraction {
               rect.minX >= split.maxX - 2 else { return false }
         let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, item.id) as? [[String: Any]]
         let location = rect.flippedBetweenScreens
-        return info?.first?[kCGWindowIsOnscreen as String] as? Bool == true && NSScreen.screens.contains {
-            $0.frame.intersects(location) && location.maxX > ($0.auxiliaryTopRightArea?.minX ?? $0.frame.minX)
-        }
+        return info?.first?[kCGWindowOwnerPID as String] as? pid_t == item.window.owner &&
+            info?.first?[kCGWindowIsOnscreen as String] as? Bool == true && NSScreen.screens.contains {
+                $0.frame.intersects(location) && location.maxX > ($0.auxiliaryTopRightArea?.minX ?? $0.frame.minX)
+            }
     }
 
-    /// 临时移出后按真实窗口的新位置还原点击点。
-    func click(_ item: BarItem, right: Bool, at relative: CGPoint, divider: CGWindowID) -> Bool {
-        guard let (rect, point) = hit(item, at: relative), isVisible(item, divider: divider) else { return false }
-        let location = CGPoint(x: point.x, y: rect.flippedBetweenScreens.maxY - (point.y - rect.minY))
+    /// 面板中的普通图标对应原状态项中心，宽控制条由用户在系统菜单栏直接操作。
+    func click(_ item: BarItem, right: Bool, divider: CGWindowID) -> Bool {
+        guard NSEvent.pressedMouseButtons == 0, let rect = currentFrame(item),
+              isVisible(item, divider: divider), rect.width <= TrayLayout.step else { return false }
+        let point = CGPoint(x: rect.midX, y: rect.midY)
+        let location = CGPoint(x: rect.midX, y: rect.flippedBetweenScreens.midY)
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(location) }),
               point.x >= (screen.auxiliaryTopRightArea?.minX ?? screen.frame.minX),
               windows.frame(item.id) == rect else { return false }
@@ -125,26 +125,35 @@ final class StatusInteraction {
                                target: item.id, pid: item.pid, moving: false),
               let up = event(right ? .rightMouseUp : .leftMouseUp, at: point,
                              target: item.id, pid: item.pid, moving: false) else { return false }
-        // 直接投递给原应用，不移动真实指针，也不会点到 ABar 的菜单栏覆盖层。
-        down.postToPid(item.pid)
-        up.postToPid(item.pid)
+        // 托管图标需要系统分发鼠标事件。只发一对，结果由外层核对弹窗。
+        let original = CGEvent(source: nil)?.location
+        down.post(tap: .cgSessionEventTap)
+        up.post(tap: .cgSessionEventTap)
+        if let original, CGEvent(source: nil)?.location == point {
+            CGWarpMouseCursorPosition(original)
+        }
         return true
     }
 
     /// 跟踪原菜单和弹窗的窗口号，避免选菜单的过程中把原图标移走。
-    func openMenus(for item: BarItem) -> [CGWindowID: CGRect] {
+    func visibleWindows(for item: BarItem, processes: Set<pid_t>,
+                        includeNormal: Bool = false) -> [CGWindowID: CGRect] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                               kCGNullWindowID) as? [[String: Any]] ?? []
         var menus = [CGWindowID: CGRect]()
+        let displays = NSScreen.screens.map { $0.frame.flippedBetweenScreens }
+        let minimumLevel = CGWindowLevelForKey(.normalWindow) + (includeNormal ? 0 : 1)
         for entry in list {
             guard let id = entry[kCGWindowNumber as String] as? CGWindowID, id != item.id,
                   let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
                   let level = entry[kCGWindowLayer as String] as? Int32,
                   let bounds = entry[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.height > 12,
+                  processes.contains(pid),
+                  (entry[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0,
+                  displays.contains(where: { $0.intersects(rect) }),
                   level == CGWindowLevelForKey(.popUpMenuWindow) ||
-                    (level > CGWindowLevelForKey(.normalWindow) && rect.height > 40 &&
-                        (pid == item.pid || pid == item.window.owner)) else { continue }
+                    (level >= minimumLevel && rect.height > 40) else { continue }
             menus[id] = rect
         }
         return menus

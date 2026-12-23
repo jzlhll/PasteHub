@@ -5,35 +5,31 @@ private final class TopDownView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// 只有主面板接收键盘事件，透明拖动区域不参与焦点切换。
 private final class TrayWindow: NSPanel {
-    var acceptsKeyboard = false
-    override var canBecomeKey: Bool { acceptsKeyboard }
+    override var canBecomeKey: Bool { true }
 }
 
-/// 面板打开时给常驻图标加独立的透明拖动区域，不接管其他菜单栏区域。
+/// 仅在面板内处理点击、长按和排序。
 private final class IconCell: NSView {
     let item: BarItem
-    let overlay: Bool
     weak var tray: TrayPanel?
     private var origin: CGPoint?
     private var longPress: Task<Void, Never>?
     private var hovered = false
-    private var picture: NSImage?
+    private let picture: NSImage?
     private var imageRect = CGRect.zero
     private var speed: String?
     private var tracking: NSTrackingArea?
 
-    init(_ item: BarItem, frame: CGRect, tray: TrayPanel, overlay: Bool) {
+    init(_ item: BarItem, frame: CGRect, tray: TrayPanel) {
         self.item = item
         self.tray = tray
-        self.overlay = overlay
+        picture = item.icon
         super.init(frame: frame)
         toolTip = item.name
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(item.name)
-        if !overlay { picture = item.icon }
         updateSpeed()
     }
 
@@ -42,7 +38,7 @@ private final class IconCell: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func updateSpeed() {
-        guard let tray, !overlay else { return }
+        guard let tray else { return }
         speed = tray.speeds[item.speedTarget]
         setAccessibilityValue(speed)
         let side = min(24, bounds.width, bounds.height)
@@ -82,10 +78,6 @@ private final class IconCell: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if overlay {
-            NSColor.black.withAlphaComponent(0.01).setFill()
-            bounds.fill()
-        }
         if hovered {
             NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 9, yRadius: 9).fill()
@@ -122,19 +114,13 @@ private final class IconCell: NSView {
         context.restoreGState()
     }
 
-    /// 只有真实菜单栏上的覆盖层可定位控制条的独立按钮，面板里的应用图标只代表整个状态项。
     private func click(_ event: NSEvent, right: Bool) {
-        let point = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(point) else { return }
-        let relative = overlay
-            ? CGPoint(x: point.x / bounds.width, y: 1 - point.y / bounds.height)
-            : CGPoint(x: 0.5, y: 0.5)
-        tray?.onClick?(item, right, relative, self)
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        tray?.onClick?(item, right, self)
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard let window else { return }
-        let start = window.convertPoint(toScreen: event.locationInWindow)
+        let start = event.locationInWindow
         origin = start
         tray?.tracking = true
         longPress?.cancel()
@@ -147,8 +133,8 @@ private final class IconCell: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let origin, let window, tray?.tracking == true else { return }
-        let p = window.convertPoint(toScreen: event.locationInWindow)
+        guard let origin, tray?.tracking == true else { return }
+        let p = event.locationInWindow
         if hypot(p.x - origin.x, p.y - origin.y) >= 4 || tray?.dragging == true {
             tray?.drag(item, to: p)
         }
@@ -157,10 +143,10 @@ private final class IconCell: NSView {
     override func mouseUp(with event: NSEvent) {
         longPress?.cancel()
         longPress = nil
-        guard let origin, let tray, tray.tracking, let window else { return }
+        guard let origin, let tray, tray.tracking else { return }
         self.origin = nil
         tray.tracking = false
-        let p = window.convertPoint(toScreen: event.locationInWindow)
+        let p = event.locationInWindow
         let moved = hypot(p.x - origin.x, p.y - origin.y) >= 4
         if tray.dragging || moved {
             tray.drop(item, at: moved ? p : nil)
@@ -177,8 +163,8 @@ private final class IconCell: NSView {
     }
 
     override func accessibilityPerformPress() -> Bool {
-        guard !overlay else { return false }
-        tray?.onClick?(item, false, CGPoint(x: 0.5, y: 0.5), self)
+        guard let onClick = tray?.onClick else { return false }
+        onClick(item, false, self)
         return true
     }
 }
@@ -186,11 +172,11 @@ private final class IconCell: NSView {
 /// 下拉面板随实际行数伸缩。常驻区同时提供被刘海或应用菜单挡住的图标入口。
 final class TrayPanel {
     private enum Destination {
-        case bar(Int)
-        case tray(Int)
+        case pinned(Int)
+        case hidden(Int)
     }
 
-    var onClick: ((BarItem, Bool, CGPoint, NSView) -> Void)?
+    var onClick: ((BarItem, Bool, NSView) -> Void)?
     var onSave: (([BarItem], [BarItem]) -> Void)?
     var onOptions: ((NSButton) -> Void)?
     var tracking = false
@@ -198,43 +184,36 @@ final class TrayPanel {
     private(set) var hasChanges = false
     var isVisible: Bool { panel.isVisible }
 
-    private let panel = TrayPanel.makePanel(acceptsKeyboard: true)
-    private let ghost = TrayPanel.makePanel()
+    private let panel = TrayWindow(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                   backing: .buffered, defer: false)
+    private let surface = NSView()
+    private let ghost = NSImageView()
     private let grid = TopDownView()
     private let caption = NSTextField(labelWithString: "")
     private let save = NSButton()
     private let options = NSButton()
     private let indicator = NSView()
-    private var shields = [NSPanel]()
     private var cells = [IconCell]()
     fileprivate private(set) var speeds = [ItemSource.SpeedTarget: String]()
     private var pinned = [BarItem]()
     private var hidden = [BarItem]()
     private var initialPinned = [CGWindowID]()
     private var initialHidden = [CGWindowID]()
-    private var bar = CGRect.zero
+    private var menuBarBottom: CGFloat = 0
     private var anchor = CGRect.zero
     private var available = CGRect.zero
-    private var columns = 5
     private var arrangement: TrayLayout?
     private var message: String?
-    private let padding: CGFloat = 10
-
-    private static func makePanel(acceptsKeyboard: Bool = false) -> NSPanel {
-        let window = TrayWindow(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                                backing: .buffered, defer: false)
-        window.acceptsKeyboard = acceptsKeyboard
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.level = .popUpMenu
-        window.hidesOnDeactivate = false
-        window.isReleasedWhenClosed = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        return window
-    }
+    private let horizontalPadding: CGFloat = 60
+    private let topPadding: CGFloat = 10
 
     init() {
-        let surface = NSView()
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.level = .popUpMenu
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.title = "ABar"
         panel.appearance = NSAppearance(named: .darkAqua)
         surface.wantsLayer = true
@@ -254,11 +233,10 @@ final class TrayPanel {
             panel.contentView = surface
         }
         panel.hasShadow = true
-        ghost.ignoresMouseEvents = true
-        ghost.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
-        ghost.hasShadow = true
+        ghost.imageScaling = .scaleProportionallyUpOrDown
+        ghost.setAccessibilityElement(false)
         surface.addSubview(grid)
-        caption.font = .systemFont(ofSize: 11, weight: .medium)
+        caption.font = .systemFont(ofSize: 13, weight: .medium)
         caption.textColor = .white.withAlphaComponent(0.88)
         caption.lineBreakMode = .byTruncatingTail
         surface.addSubview(caption)
@@ -291,16 +269,8 @@ final class TrayPanel {
     }
 
     /// 原应用的弹窗可能低于系统菜单层级。降低面板层级，保留当前位置和内容。
-    func setOriginalMenuTarget(_ id: CGWindowID?) {
-        panel.level = id == nil ? .popUpMenu : .floating
-        for shield in shields {
-            guard let cell = shield.contentView as? IconCell else { continue }
-            shield.ignoresMouseEvents = cell.item.id == id
-        }
-    }
-
-    func isMenuBarOverlay(_ view: NSView) -> Bool {
-        (view as? IconCell)?.overlay == true
+    func setOriginalMenuActive(_ active: Bool) {
+        panel.level = active ? .floating : .popUpMenu
     }
 
     func showName(_ name: String?) {
@@ -310,13 +280,8 @@ final class TrayPanel {
     }
 
     func present(anchor: CGRect, screen: NSScreen, pinned: [BarItem], hidden: [BarItem],
-                 columns: Int, message: String?) {
-        guard !tracking else { return }
-        self.columns = columns
-        if hasChanges {
-            layout()
-            return
-        }
+                 message: String?) {
+        guard !tracking, !hasChanges else { return }
         self.anchor = anchor
         self.pinned = pinned
         self.hidden = hidden
@@ -324,23 +289,8 @@ final class TrayPanel {
         initialHidden = hidden.map(\.id)
         self.message = message
         available = screen.visibleFrame
-        let h = max(NSStatusBar.system.thickness, screen.frame.maxY - anchor.minY)
-        bar = CGRect(x: screen.frame.minX, y: screen.frame.maxY - h, width: screen.frame.width, height: h)
+        menuBarBottom = min(anchor.minY, screen.frame.maxY - NSStatusBar.system.thickness)
         layout()
-        removeShields()
-        for item in pinned where item.window.onScreen {
-            let rect = item.window.frame.flippedBetweenScreens
-            guard bar.contains(CGPoint(x: rect.midX, y: rect.midY)), !rect.intersects(anchor),
-                  rect.minX >= (screen.auxiliaryTopRightArea?.minX ?? screen.frame.minX) else { continue }
-            let shield = Self.makePanel()
-            shield.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-            shield.setAccessibilityElement(false)
-            shield.hasShadow = false
-            shield.setFrame(rect, display: false)
-            shield.contentView = IconCell(item, frame: CGRect(origin: .zero, size: rect.size), tray: self, overlay: true)
-            shield.orderFrontRegardless()
-            shields.append(shield)
-        }
         panel.makeKeyAndOrderFront(nil)
     }
 
@@ -362,27 +312,19 @@ final class TrayPanel {
     }
 
     private func layout() {
-        let top = bar.minY - 5
+        let top = menuBarBottom - 5
         let footer: CGFloat = 29
-        let maxHeight = max(1, top - available.minY - 10 - padding - footer)
-        let maxWidth = max(TrayLayout.step, available.width - 2 * padding - 10)
-        var count = columns
-        var layout: TrayLayout
-        // 只在行高总和超出屏幕时临时增加列数，不改变用户设置。
-        repeat {
-            layout = TrayLayout(pinned: pinned, hidden: hidden, columns: count, maximumWidth: maxWidth,
-                                speeds: speeds)
-            if layout.hidden.bottom <= maxHeight || CGFloat(count) * TrayLayout.step >= maxWidth { break }
-            count += 1
-        } while true
+        let maxHeight = max(1, top - available.minY - 10 - topPadding - footer)
+        let maxWidth = max(TrayLayout.step, available.width - 2 * horizontalPadding - 10)
+        let layout = TrayLayout(pinned: pinned, hidden: hidden, speeds: speeds)
         arrangement = layout
         let contentHeight = layout.hidden.bottom
-        // 用尽可用宽度仍放不下时，等比缩放整个网格，拖放与点击仍使用原始布局坐标。
-        let scale = min(1, maxHeight / contentHeight)
+        // 屏幕空间不足时只缩放网格，拖放与点击仍使用原始布局坐标。
+        let scale = min(1, maxHeight / contentHeight, maxWidth / layout.width)
         let gridWidth = layout.width * scale
         let gridHeight = contentHeight * scale
-        let width = max(3 * TrayLayout.step, ceil(gridWidth)) + padding * 2
-        let height = ceil(gridHeight) + padding + footer
+        let width = ceil(gridWidth) + horizontalPadding * 2
+        let height = ceil(gridHeight) + topPadding + footer
         // 常驻项会挤动入口，整理期间保持面板左上角不动。重新打开时再对齐入口。
         let proposedX = panel.isVisible && available.intersects(panel.frame) ? panel.frame.minX : anchor.midX - width / 2
         let x = max(available.minX + 5, min(proposedX, available.maxX - width - 5))
@@ -391,7 +333,7 @@ final class TrayPanel {
         options.frame = CGRect(x: width - 35, y: 3, width: 28, height: 26)
         save.isHidden = !hasChanges
         save.frame = CGRect(x: width - 92, y: 4, width: 56, height: 24)
-        caption.frame = CGRect(x: 14, y: 8, width: width - (hasChanges ? 110 : 50), height: 16)
+        caption.frame = CGRect(x: 14, y: 6, width: width - (hasChanges ? 110 : 50), height: 20)
         caption.alignment = .left
         showName(nil)
         grid.subviews.forEach { $0.removeFromSuperview() }
@@ -415,21 +357,15 @@ final class TrayPanel {
     private func addCells(_ items: [BarItem], section: TrayLayout.Section, empty: String) {
         if items.isEmpty { label(empty, y: section.top + 8) }
         for (item, rect) in zip(items, section.frames) {
-            let cell = IconCell(item, frame: rect, tray: self, overlay: false)
+            let cell = IconCell(item, frame: rect, tray: self)
             grid.addSubview(cell)
             cells.append(cell)
         }
     }
 
     private func destination(at point: CGPoint, preview: Bool = false) -> Destination? {
-        if bar.contains(point) {
-            if let index = pinned.firstIndex(where: { $0.pinned && $0.window.frame.flippedBetweenScreens.contains(point) }) {
-                return .bar(index + (point.x >= pinned[index].window.frame.midX ? 1 : 0))
-            }
-            return .bar(0)
-        }
-        guard panel.frame.contains(point), let arrangement else { return nil }
-        let p = grid.convert(panel.convertPoint(fromScreen: point), from: nil)
+        guard surface.bounds.contains(surface.convert(point, from: nil)), let arrangement else { return nil }
+        let p = grid.convert(point, from: nil)
         let inPinned = p.y < arrangement.pinned.bottom
         let section = inPinned ? arrangement.pinned : arrangement.hidden
         let (index, marker) = section.insertion(at: p)
@@ -438,26 +374,24 @@ final class TrayPanel {
                                      y: marker.y + 6, width: 3, height: TrayLayout.step - 12)
             grid.addSubview(indicator)
         }
-        return inPinned ? .bar(index) : .tray(index)
+        return inPinned ? .pinned(index) : .hidden(index)
     }
 
     func drag(_ item: BarItem, to point: CGPoint) {
         if !dragging {
             dragging = true
-            let view = NSImageView()
-            view.image = item.icon
-            view.imageScaling = .scaleProportionallyUpOrDown
-            ghost.contentView = view
+            ghost.image = item.icon
+            surface.addSubview(ghost)
         }
-        let width: CGFloat = 30
-        ghost.setFrame(CGRect(x: point.x - width / 2, y: point.y - 15, width: width, height: 30), display: true)
-        if !ghost.isVisible { ghost.orderFrontRegardless() }
+        let local = surface.convert(point, from: nil)
+        ghost.frame = CGRect(x: local.x - 15, y: local.y - 15, width: 30, height: 30)
+        ghost.isHidden = !surface.bounds.contains(local)
         indicator.removeFromSuperview()
         let inPinned = pinned.contains { $0.id == item.id }
         switch destination(at: point, preview: true) {
-        case .bar:
+        case .pinned:
             showName(inPinned ? "放开以排序" : "放开以常驻")
-        case .tray:
+        case .hidden:
             showName(inPinned ? "放开以收纳" : "放开以排序")
         case nil:
             showName("放开以取消")
@@ -465,10 +399,7 @@ final class TrayPanel {
     }
 
     func drop(_ item: BarItem, at point: CGPoint?) {
-        dragging = false
-        ghost.orderOut(nil)
-        ghost.contentView = nil
-        indicator.removeFromSuperview()
+        endDrag()
         showName(nil)
         guard let point, let dest = destination(at: point) else { return }
         // 插入位置按移除前的网格计算。同一栏内向后移时，要扣除原来的位置。
@@ -478,9 +409,9 @@ final class TrayPanel {
         else if let lower { hidden.remove(at: lower) }
         else { return }
         switch dest {
-        case .bar(let index):
+        case .pinned(let index):
             pinned.insert(item, at: index - ((upper ?? Int.max) < index ? 1 : 0))
-        case .tray(let index):
+        case .hidden(let index):
             hidden.insert(item, at: index - ((lower ?? Int.max) < index ? 1 : 0))
         }
         hasChanges = pinned.map(\.id) != initialPinned || hidden.map(\.id) != initialHidden
@@ -488,20 +419,19 @@ final class TrayPanel {
         layout()
     }
 
-    func removeShields() {
-        shields.forEach { $0.orderOut(nil) }
-        shields.removeAll()
+    private func endDrag() {
+        dragging = false
+        ghost.removeFromSuperview()
+        ghost.image = nil
+        indicator.removeFromSuperview()
     }
 
     func close() {
         speeds.removeAll()
-        guard isVisible || dragging || !shields.isEmpty else { return }
+        guard isVisible || dragging else { return }
         tracking = false
-        dragging = false
+        endDrag()
         hasChanges = false
-        ghost.orderOut(nil)
-        ghost.contentView = nil
-        removeShields()
         panel.orderOut(nil)
         grid.subviews.forEach { $0.removeFromSuperview() }
         cells.removeAll()

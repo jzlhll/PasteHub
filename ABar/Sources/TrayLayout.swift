@@ -28,72 +28,32 @@ struct TrayLayout {
         }
     }
 
-    /// 相邻且能确认来自同一应用的多个状态项尽量同行，各自保留独立的事件目标。
-    private struct Run {
-        let widths: [CGFloat]
-        let width: CGFloat
-    }
-
-    private static func runs(_ items: [BarItem], normalWidth: CGFloat, limit: CGFloat,
-                             speeds: [ItemSource.SpeedTarget: String]) -> [Run] {
-        func itemWidth(_ item: BarItem) -> CGFloat {
-            speeds[item.speedTarget] == nil ? step : min(112, max(88, item.window.frame.width))
-        }
-        var runs = [Run]()
-        var start = 0
-        while start < items.count {
-            var end = start + 1
-            var width = itemWidth(items[start])
-            var widths = [width]
-            var hasWideItem = width > step
-            if let pid = items[start].groupPID {
-                while end < items.count, items[end].groupPID == pid {
-                    let next = itemWidth(items[end])
-                    hasWideItem = hasWideItem || next > step
-                    if width + next > (hasWideItem ? limit : normalWidth) { break }
-                    widths.append(next)
-                    width += next
-                    end += 1
-                }
+    init(pinned: [BarItem], hidden: [BarItem], speeds: [ItemSource.SpeedTarget: String]) {
+        // 两个分区固定共用五列，网速文字只加宽所在列。
+        var widths = [CGFloat](repeating: Self.step, count: 5)
+        for items in [pinned, hidden] {
+            for (index, item) in items.enumerated() where speeds[item.speedTarget] != nil {
+                let column = index % widths.count
+                widths[column] = max(widths[column], min(112, max(88, item.window.frame.width)))
             }
-            runs.append(Run(widths: widths, width: width))
-            start = end
         }
-        return runs
-    }
+        width = widths.reduce(0, +)
 
-    init(pinned: [BarItem], hidden: [BarItem], columns: Int, maximumWidth: CGFloat,
-         speeds: [ItemSource.SpeedTarget: String]) {
-        let normalWidth = min(maximumWidth, CGFloat(columns) * Self.step)
-        let upper = Self.runs(pinned, normalWidth: normalWidth, limit: maximumWidth, speeds: speeds)
-        let lower = Self.runs(hidden, normalWidth: normalWidth, limit: maximumWidth, speeds: speeds)
-        let widest = (upper + lower).map(\.width).max() ?? 0
-        let contentWidth = min(maximumWidth, max(normalWidth, ceil(widest)))
-        width = contentWidth
-
-        func section(_ runs: [Run], top: CGFloat) -> Section {
-            var frames = [CGRect]()
+        func section(_ items: [BarItem], top: CGFloat) -> Section {
             var x: CGFloat = 0
-            var y = top
-            for run in runs {
-                if x > 0 && x + run.width > normalWidth {
-                    y += Self.step
-                    x = 0
-                }
-                // 超过常规列宽的网速项独占一行，不增加普通图标的列数。
-                let rowWidth = run.width > normalWidth ? min(run.width, contentWidth) : normalWidth
-                let inset = (contentWidth - rowWidth) / 2
-                for length in run.widths {
-                    let w = min(contentWidth, length)
-                    frames.append(CGRect(x: inset + x, y: y, width: w, height: Self.step))
-                    x += w
-                }
+            let frames = items.indices.map { index in
+                let column = index % widths.count
+                if column == 0 { x = 0 }
+                let y = top + CGFloat(index / widths.count) * Self.step
+                let frame = CGRect(x: x, y: y, width: widths[column], height: Self.step)
+                x += frame.width
+                return frame
             }
             return Section(top: top, frames: frames)
         }
 
-        let first = section(upper, top: 22)
+        let first = section(pinned, top: 22)
         self.pinned = first
-        self.hidden = section(lower, top: first.bottom + 22)
+        self.hidden = section(hidden, top: first.bottom + 22)
     }
 }
