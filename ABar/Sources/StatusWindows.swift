@@ -27,6 +27,10 @@ struct BarItem: Identifiable, Equatable {
     let isInputSource: Bool
     let pinned: Bool
     var id: CGWindowID { window.id }
+    var isWiFi: Bool { systemSymbol == "wifi" }
+    var speedTarget: ItemSource.SpeedTarget {
+        ItemSource.SpeedTarget(id: id, pid: pid, frame: window.frame)
+    }
 
     var fallbackIcon: NSImage? {
         if systemSymbol == nil, let icon = NSRunningApplication(processIdentifier: pid)?.icon?.copy() as? NSImage {
@@ -94,6 +98,69 @@ nonisolated struct ItemSource: Sendable {
         return CGRect(origin: position, size: size)
     }
 
+    struct SpeedTarget: Hashable, Sendable {
+        let id: CGWindowID
+        let pid: pid_t
+        let frame: CGRect
+    }
+
+    /// 同一进程可以有多个状态项，只读取与面板窗口位置匹配的元素。
+    static func readSpeeds(_ targets: [SpeedTarget]) -> [SpeedTarget: String] {
+        var result = [SpeedTarget: String]()
+        for (pid, items) in Dictionary(grouping: targets, by: \.pid) {
+            guard !Task.isCancelled else { break }
+            for root in extras(pid) {
+                guard !Task.isCancelled else { return [:] }
+                guard let rect = bounds(of: root),
+                      let target = items.first(where: { matches(rect, $0.frame) }) else { continue }
+                let lines = speedLines(in: root)
+                if !lines.isEmpty { result[target] = lines.joined(separator: "\n") }
+            }
+        }
+        return result
+    }
+
+    private static func matches(_ rect: CGRect, _ frame: CGRect) -> Bool {
+        abs(rect.midX - frame.midX) < 2 && abs(rect.midY - frame.midY) < 3 && abs(rect.width - frame.width) < 4
+    }
+
+    // 只提取速率，不把同一辅助功能描述中的其他内容带到面板。
+    private static let rate = try? NSRegularExpression(
+        pattern: #"(?i)[↑↓⇧⇩⬆⬇]?\h*\d+(?:[.,]\d+)*\h*(?:[kmgt]i?(?:b|bit|byte)?|b|bit|byte)s?\h*(?:/\h*s(?:ec)?|ps)\b"#
+    )
+
+    private static func speedLines(in root: AXUIElement) -> [String] {
+        guard let rate else { return [] }
+        let keys = ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren"]
+        var queue = [root]
+        var lines = [String]()
+        // 每个元素只跨进程查询一次。限制遍历总量，不进入应用的弹出菜单。
+        var index = 0
+        while index < queue.count && lines.count < 2 && !Task.isCancelled {
+            let element = queue[index]
+            index += 1
+            AXUIElementSetMessagingTimeout(element, 0.06)
+            var attributes: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &attributes) == .success,
+                  let values = attributes as? [Any], values.count == keys.count,
+                  values[0] as? String != "AXMenu" else { continue }
+            let previousCount = lines.count
+            for case let text as String in values[1...3] where text.utf16.count <= 256 {
+                let value = text as NSString
+                let matches = rate.matches(in: text, range: NSRange(location: 0, length: value.length))
+                if matches.isEmpty { continue }
+                for match in matches.prefix(2 - lines.count) {
+                    lines.append(value.substring(with: match.range).trimmingCharacters(in: .whitespaces))
+                }
+                break
+            }
+            if lines.count == previousCount, let children = values[4] as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(24 - queue.count))
+            }
+        }
+        return lines
+    }
+
     enum ActionResult: Sendable {
         case performed, unsupported, changed, unconfirmed
     }
@@ -102,8 +169,7 @@ nonisolated struct ItemSource: Sendable {
     static func activate(pid: pid_t, frame: CGRect, point: CGPoint, wide: Bool, right: Bool) -> ActionResult {
         for root in extras(pid) {
             guard !Task.isCancelled else { return .changed }
-            guard let rect = bounds(of: root), abs(rect.midX - frame.midX) < 2,
-                  abs(rect.midY - frame.midY) < 3, abs(rect.width - frame.width) < 4 else { continue }
+            guard let rect = bounds(of: root), matches(rect, frame) else { continue }
             let target: AXUIElement
             let targetRect: CGRect
             if wide {
@@ -225,15 +291,14 @@ final class StatusWindows {
         }
     }
 
-    /// 系统托管的项目共用应用图标，原图暂时不可用时按模块匹配符号。
-    private func symbolForControl(title: String, identifier: String, label: String) -> String {
+    /// 系统电池不参与管理，其余系统项按模块匹配符号。
+    private func symbolForControl(title: String, identifier: String, label: String) -> String? {
         let fields = [title, identifier, label].map {
             $0.lowercased().filter { $0.isLetter || $0.isNumber }
         }
         let symbols = [
             (["wifi", "airport", "无线局域网"], "wifi"),
             (["bluetooth", "蓝牙"], "bluetooth"),
-            (["battery", "电池"], "battery.75percent"),
             (["spotlight", "聚焦"], "magnifyingglass"),
             (["sound", "volume", "声音", "音量"], "speaker.wave.2.fill"),
             (["display", "显示器"], "display"),
@@ -248,6 +313,7 @@ final class StatusWindows {
             (["siri"], "waveform")
         ]
         for field in fields {
+            if field.contains("battery") || field.contains("电池") { return nil }
             for (names, symbol) in symbols where names.contains(where: { field.contains($0) }) {
                 if NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil { return symbol }
             }
@@ -285,7 +351,7 @@ final class StatusWindows {
         var items = [BarItem]()
         let fixed = Set(["clock", "bentobox", "bentobox-0", "controlcenter", "audiovideomodule",
                          "facetime", "screencaptureui", "privacyindicator", "com.apple.menuextra.clock",
-                         "com.apple.menuextra.controlcenter"])
+                         "com.apple.menuextra.controlcenter", "com.apple.menuextra.battery"])
         for w in candidates {
             let source = sources[w.id]
             let pid = source?.pid ?? w.owner
@@ -295,9 +361,10 @@ final class StatusWindows {
             let title = w.title.isEmpty ? identifier : w.title
             let system = ["com.apple.controlcenter", "com.apple.systemuiserver"].contains(bundle.lowercased())
             if fixed.contains(title.lowercased()) || fixed.contains(identifier.lowercased()) { continue }
-            if system && title.isEmpty && w.frame.midX > button.frame.midX { continue }
             let label = source?.label ?? ""
             let symbol = system ? symbolForControl(title: title, identifier: identifier, label: label) : nil
+            if system && symbol == nil { continue }
+            if system && title.isEmpty && symbol != "wifi" && w.frame.midX > button.frame.midX { continue }
             let isInputSource = bundle.lowercased() == "com.apple.textinputmenuagent"
             let name: String
             if isInputSource {

@@ -23,7 +23,7 @@ struct PermissionView: View {
             Text("两项权限都开启后，ABar 才能收纳图标。请在系统设置中逐项允许 ABar。")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 14) {
-                row("辅助功能", detail: "移动图标，操作原菜单和播放按钮。",
+                row("辅助功能", detail: "移动图标，操作原菜单和播放按钮，读取菜单栏网速文字。",
                     granted: permissions.accessibility, current: true)
                 Divider()
                 row("屏幕录制", detail: "获取菜单栏图标和播放控制条的图像，仅在本机内存中使用。",

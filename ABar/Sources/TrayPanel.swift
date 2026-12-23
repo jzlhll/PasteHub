@@ -22,6 +22,7 @@ private final class IconCell: NSView {
     private var picture: NSImage?
     private var imageRect = CGRect.zero
     private var hasOriginal = false
+    private var speed: String?
     private var tracking: NSTrackingArea?
 
     init(_ item: BarItem, frame: CGRect, tray: TrayPanel, overlay: Bool) {
@@ -42,6 +43,13 @@ private final class IconCell: NSView {
 
     func updateImage() {
         guard let tray, !overlay else { return }
+        speed = tray.speeds[item.speedTarget]
+        setAccessibilityValue(speed)
+        if speed != nil {
+            picture = item.fallbackIcon
+            needsDisplay = true
+            return
+        }
         let original = tray.original(for: item)
         hasOriginal = original != nil
         picture = original ?? item.fallbackIcon
@@ -90,13 +98,45 @@ private final class IconCell: NSView {
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 9, yRadius: 9).fill()
         }
         NSGraphicsContext.current?.imageInterpolation = .high
-        picture?.draw(in: imageRect)
+        if let speed {
+            drawSpeed(speed)
+        } else {
+            picture?.draw(in: imageRect)
+        }
+    }
+
+    private func drawSpeed(_ speed: String) {
+        let area = bounds.insetBy(dx: 2, dy: 2)
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        let text = NSAttributedString(string: speed, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+            .foregroundColor: NSColor.white, .paragraphStyle: style
+        ])
+        let size = text.boundingRect(with: CGSize(width: 2048, height: 100),
+                                     options: [.usesLineFragmentOrigin, .usesFontLeading]).integral.size
+        let iconWidth: CGFloat = picture != nil && area.width >= size.width + 22 ? 22 : 0
+        let scale = min(1, (area.width - iconWidth) / max(1, size.width), area.height / max(1, size.height))
+        let x = area.midX - (iconWidth + size.width * scale) / 2
+        if iconWidth > 0 {
+            picture?.draw(in: CGRect(x: x, y: area.midY - 9, width: 18, height: 18))
+        }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        context.translateBy(x: x + iconWidth, y: area.midY - size.height * scale / 2)
+        context.scaleBy(x: scale, y: scale)
+        text.draw(in: CGRect(origin: .zero, size: size))
+        context.restoreGState()
     }
 
     /// 图像和命中共用同一矩形。传递左上角为原点的比例，移动真实窗口后再换算成屏幕坐标。
     private func click(_ event: NSEvent, right: Bool) {
         let point = convert(event.locationInWindow, from: nil)
         guard bounds.contains(point) else { return }
+        if !overlay && (speed != nil || item.isWiFi) {
+            tray?.onClick?(item, right, CGPoint(x: 0.5, y: 0.5), self)
+            return
+        }
         let rect = overlay ? bounds : imageRect
         if (!overlay && !hasOriginal) || !rect.contains(point) {
             if item.window.frame.width <= TrayLayout.step {
@@ -156,7 +196,7 @@ private final class IconCell: NSView {
     }
 
     override func accessibilityPerformPress() -> Bool {
-        guard item.window.frame.width <= TrayLayout.step else { return false }
+        guard item.window.frame.width <= TrayLayout.step || speed != nil || item.isWiFi else { return false }
         tray?.onClick?(item, false, CGPoint(x: 0.5, y: 0.5), self)
         return true
     }
@@ -191,6 +231,8 @@ final class TrayPanel {
     private let indicator = NSView()
     private var shields = [NSPanel]()
     private var cells = [IconCell]()
+    private var speedTask: Task<Void, Never>?
+    fileprivate private(set) var speeds = [ItemSource.SpeedTarget: String]()
     private var pinned = [BarItem]()
     private var hidden = [BarItem]()
     private var initialPinned = [CGWindowID]()
@@ -274,7 +316,7 @@ final class TrayPanel {
     }
 
     func original(for item: BarItem) -> NSImage? {
-        guard let image = images[item.id], image.size == item.window.frame.size else { return nil }
+        guard !item.isWiFi, let image = images[item.id], image.size == item.window.frame.size else { return nil }
         return image
     }
 
@@ -317,6 +359,28 @@ final class TrayPanel {
             shields.append(shield)
         }
         panel.makeKeyAndOrderFront(nil)
+        if speedTask == nil {
+            speedTask = Task { [weak self] in
+                while let self, !Task.isCancelled, isVisible {
+                    let next = ContinuousClock.now.advanced(by: .seconds(1))
+                    await refreshSpeeds()
+                    try? await Task.sleep(until: next, clock: .continuous)
+                }
+            }
+        }
+    }
+
+    private func refreshSpeeds() async {
+        let targets = cells.compactMap { $0.item.isWiFi ? nil : $0.item.speedTarget }
+        guard !targets.isEmpty else { speeds.removeAll(); return }
+        let worker = Task.detached(priority: .utility) { ItemSource.readSpeeds(targets) }
+        let values = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, isVisible else { return }
+        let previous = speeds
+        speeds = values
+        for cell in cells where previous[cell.item.speedTarget] != values[cell.item.speedTarget] {
+            cell.updateImage()
+        }
     }
 
     private func layout() {
@@ -451,6 +515,9 @@ final class TrayPanel {
     }
 
     func close() {
+        speedTask?.cancel()
+        speedTask = nil
+        speeds.removeAll()
         guard isVisible || dragging || !shields.isEmpty else { return }
         tracking = false
         dragging = false

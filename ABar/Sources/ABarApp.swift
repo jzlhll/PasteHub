@@ -276,12 +276,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshImages(_ bar: BarSnapshot, beforeHiding: Bool = false) async {
         guard checkPermissions() else { return }
-        let windows = bar.items.map(\.window)
+        let windows = bar.items.filter { !$0.isWiFi }.map(\.window)
         let worker = Task.detached(priority: .utility) { IconCapture.images(windows) }
         let images = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
         guard !Task.isCancelled, beforeHiding || wantsPanel, !tray.tracking, checkPermissions() else { return }
         var result = [CGWindowID: NSImage]()
-        for item in bar.items {
+        for item in bar.items where !item.isWiFi {
             guard interaction.windows.frame(item.id)?.size == item.window.frame.size else { continue }
             let size = item.window.frame.size
             if let image = images[item.id],
