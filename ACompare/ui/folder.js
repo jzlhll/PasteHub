@@ -51,6 +51,7 @@ class FolderTree {
   rows = []
   roots = []
   compared = 0
+  hasGitTime = false
   structureChanged = false
 
   constructor(rules, waitingForGit) {
@@ -108,7 +109,9 @@ class FolderTree {
         this.structureChanged = true
       }
       for (const [k, attrs] of sides.entries()) {
-        if (attrs) Object.assign(row.sides[k], attrs)
+        if (!attrs) continue
+        Object.assign(row.sides[k], attrs)
+        if (attrs.git && !row.excluded) this.hasGitTime = true
       }
       this.complete(row)
     }
@@ -118,7 +121,9 @@ class FolderTree {
     for (const [index, times] of updates) {
       const row = this.rows[index]
       for (const [side, time] of times.entries()) {
-        if (time != null) row.sides[side].time = time
+        if (time == null) continue
+        row.sides[side].time = time
+        if (!row.excluded && !row.sides[side].error) this.hasGitTime = true
       }
     }
     if (!done) return

@@ -88,6 +88,8 @@ struct Attributes {
     stamp: Option<text::Stamp>,
     bytes: u64,
     time: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    git: bool,
     error: Option<String>,
 }
 
@@ -188,9 +190,12 @@ impl Entry {
             Ok(m) if (self.kind == "folder" && m.is_dir())
                 || (self.kind != "folder" && m.is_file()) =>
             {
-                attrs.time = times.get(self.source()).copied().unwrap_or_else(|| {
-                    m.mtime() as f64 * 1000. + m.mtime_nsec() as f64 / 1e6
-                });
+                if let Some(&time) = times.get(self.source()) {
+                    attrs.time = time;
+                    attrs.git = true;
+                } else {
+                    attrs.time = m.mtime() as f64 * 1000. + m.mtime_nsec() as f64 / 1e6;
+                }
                 if m.is_file() {
                     attrs.bytes = m.len();
                     attrs.stamp = Some(text::stamp(&m));

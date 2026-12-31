@@ -158,12 +158,13 @@ function createComparison(tab, state, groupTrigger, showNotice) {
       ' 行</span><span>只读</span></footer>'
     )
   }
-  function refreshScanProgress() {
+  function refreshScanStatus() {
     const footer = app.querySelector('.scan-status')
-    const { compared, rows, finished } = state.data
+    const { compared, rows, finished, waitingForGit, hasGitTime } = state.data
+    app.querySelector('.git-time').hidden = waitingForGit || !hasGitTime
     if (!finished) {
-      updateScanProgress(footer, compared, rows.length, state.data.waitingForGit)
-    } else if (footer.querySelector('.scan-track')) {
+      updateScanProgress(footer, compared, rows.length, waitingForGit)
+    } else if (!state.busy && footer.querySelector('.scan-track')) {
       footer.outerHTML = scanFooter(finished, compared)
       app.querySelector('.scan-status').classList.add('just-finished')
     }
@@ -217,8 +218,8 @@ function createComparison(tab, state, groupTrigger, showNotice) {
       : textFoldSwitch(state.filter) + button('rules', ico('rules') + '规则')
     const toolbar =
       '<header>' +
-      '<h1>' +
-      (folder ? '文件夹比较' : '文件比较') +
+      '<h1 class="row">' +
+      (folder ? '文件夹比较' + gitTimeIcon : '文件比较') +
       '</h1>' +
       mode +
       button('swap', ico('swap') + '交换') +
@@ -258,7 +259,7 @@ function createComparison(tab, state, groupTrigger, showNotice) {
       app.append(overlay)
     }
     setRatio()
-    if (folder && state.data && !state.data.finished) refreshScanProgress()
+    if (folder && state.data) refreshScanStatus()
     if (state.data && app.isConnected) mountPanes()
     showNotice()
   }
@@ -324,9 +325,17 @@ function createComparison(tab, state, groupTrigger, showNotice) {
               space.append(node)
             }
             const old = node.rendered
-            if (old?.row === row && old.index === i && old.status === row.status && old.branch === row.branch)
+            const waiting = state.data.waitingForGit
+            if (
+              old?.row === row &&
+              old.index === i &&
+              old.status === row.status &&
+              old.branch === row.branch &&
+              old.waiting === waiting
+            ) {
               return
-            node.rendered = { row, index: i, status: row.status, branch: row.branch }
+            }
+            node.rendered = { row, index: i, status: row.status, branch: row.branch, waiting }
             node.dataset.row = i
             node.className = state.selected === row.key ? 'tree chosen' : 'tree'
             node.innerHTML = folderCell(row, k, i)
@@ -387,7 +396,7 @@ function createComparison(tab, state, groupTrigger, showNotice) {
         state.position.top = panes[0].scrollTop
         first = -1
         draw()
-        refreshScanProgress()
+        refreshScanStatus()
         return restored
       }
     }

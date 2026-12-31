@@ -55,6 +55,13 @@ const icons = {
 }
 const ico = (id, n = 16) =>
   `<svg aria-hidden="true" style="width:${n / 16}rem;height:${n / 16}rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${icons[id]}"/></svg>`
+const gitTimeIcon = `<span class="git-time" hidden title="本次比较中有文件使用 Git 提交时间">
+  <svg role="img" aria-label="使用 Git 提交时间" width="1rem" height="1rem" viewBox="0 0 24 24" fill="white">
+    <rect x="3.5" y="3.5" width="17" height="17" rx="2" transform="rotate(45 12 12)" fill="#f05032"/>
+    <path d="M7 4l10 10M10.5 7.5V17" stroke="white" stroke-width="2"/>
+    <circle cx="10.5" cy="7.5" r="2.1"/><circle cx="17" cy="14" r="2.1"/><circle cx="10.5" cy="17" r="2.1"/>
+  </svg>
+</span>`
 const logo =
   '<img class="logo" width="98" height="98" alt="" src="' +
   new URL('icon.png', document.currentScript.src).href +
