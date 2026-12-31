@@ -1,4 +1,4 @@
-function createPage(tab, cfg) {
+function createPage(tab, { cfg, recordFirst = false }) {
   const { app, page, paths } = tab
   const folder = page === 'folder'
   const state = {
@@ -260,16 +260,21 @@ function createPage(tab, cfg) {
         setupCompare()
         if (gitPath !== state.gitCommand) inspectChanges(true).catch(toast)
       }
-      if (!align && !refresh) config('record', { page, paths }).catch(toast)
+      if (recordFirst) {
+        recordFirst = false
+        config('record', { page, paths }).catch(toast)
+      }
     }
     invoke('start', { tab: tab.id, task, git: gitPath, output }).catch(fail)
   }
-  async function receive(items, side = 0) {
+  async function receive(items, { side = 0, fromFolder = false } = {}) {
     // 单侧目录保留原来的左右位置，空侧等待用户选择。
     const kind = await invoke('check_paths', { paths: items.filter(Boolean) })
     if (tab.closed) return
-    if (page === 'home') return openTab(kind, items)
+    if (page === 'home') return openTab(kind, { paths: items, recordFirst: true })
     if (kind !== page) throw new Error(folder ? '请拖入文件夹' : '请拖入文本文件')
+    // 首次扫描尚未完成时也可以从目录行进入子目录。
+    if (fromFolder) recordFirst = false
     if (items.length === 2) paths.splice(0, 2, ...items)
     else paths[side] = items[0]
     stopJob()
@@ -446,13 +451,13 @@ function createPage(tab, cfg) {
       }
       case 'folder':
       case 'text':
-        return openTab(op)
+        return openTab(op, { recordFirst: true })
       case 'record':
         return historyView.select(n)
       case 'openRecord': {
         const record = historyView.selected
         if (!record) return
-        return tabs.openHistory(record.page, record.paths, await config())
+        return tabs.openHistory(record.page, record.paths, { cfg: await config() })
       }
       case 'group':
         return historyView.toggleGroup(arg)
@@ -467,13 +472,13 @@ function createPage(tab, cfg) {
         return finishDialog()
       case 'choose': {
         const value = await invoke('choose', { folder })
-        if (value) await receive([value], n)
+        if (value) await receive([value], { side: n })
         return
       }
       case 'compareNew':
-        return openTab('folder', contextFolders)
+        return openTab('folder', { paths: contextFolders })
       case 'compareHere':
-        return receive(contextFolders)
+        return receive(contextFolders, { fromFolder: true })
       case 'copySelection':
         return invoke('external', { action: 'copy', path: contextSelection })
       case 'reveal':
@@ -554,7 +559,6 @@ function createPage(tab, cfg) {
         dismissed = ''
         externalChange = ''
         if (!state.data) return compare()
-        config('record', { page, paths }).catch(toast)
         return setupCompare()
       case 'reload':
         return compare()
@@ -640,10 +644,7 @@ function createPage(tab, cfg) {
     if (row.conflict || row.sides.some((f) => f?.error)) return toast(row.reason)
     if (row.folder) return
     if (row.sides.includes(null)) return toast('仅一侧存在，无法比较正文')
-    openTab(
-      'text',
-      row.sides.map((e) => e.path),
-    ).catch(toast)
+    openTab('text', { paths: row.sides.map((e) => e.path) }).catch(toast)
   })
   app.addEventListener('contextmenu', (e) => {
     const history = e.target.closest('.record')
@@ -703,7 +704,7 @@ function createPage(tab, cfg) {
     app.querySelector('.dropping')?.remove()
     if (state.modal || page === 'settings' || payload.type === 'leave' || !payload.position) return
     const side = payload.position.x / devicePixelRatio >= app.clientWidth * state.ratio ? 1 : 0
-    if (payload.type === 'drop') return receive(payload.paths, side).catch(toast)
+    if (payload.type === 'drop') return receive(payload.paths, { side }).catch(toast)
     const overlay = document.createElement('div')
     overlay.className = 'dropping'
     overlay.textContent = page === 'home' ? '松开以比较' : '松开以放到' + (side ? '右侧' : '左侧')

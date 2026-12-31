@@ -14,18 +14,20 @@ window.addEventListener('unhandledrejection', (e) => toast(e.reason))
 const tabs = createTabs(createPage, () => openTab('settings').catch(toast))
 const homeStartup = new HomeStartup()
 
-async function openTab(page, paths = []) {
-  tabs.open(page, paths, await config())
+async function openTab(page, { paths = [], recordFirst = false } = {}) {
+  tabs.open(page, paths, { cfg: await config(), recordFirst })
 }
 
 async function openRequests() {
-  for (const [page, paths] of await invoke('take_requests')) await openTab(page, paths)
+  for (const [page, paths] of await invoke('take_requests')) {
+    await openTab(page, { paths, recordFirst: true })
+  }
 }
 
 async function init() {
   const initial = await config()
   applyTheme(initial.prefs?.display?.theme)
-  const home = tabs.open('home', [], initial)
+  const home = tabs.open('home', [], { cfg: initial })
   homeStartup.onHomeOpened()
   const listen = window.__TAURI__.event.listen
   await listen('history-changed', () => {
